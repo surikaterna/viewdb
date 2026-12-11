@@ -1,5 +1,11 @@
 # viewdb_persistence_store_mongodb
 
+## 4.5.5
+
+### Patch Changes
+
+- 4402ff3: Upgrade the MongoDB driver from v6 to v7. The MongoDB persistence store now requires Node.js 20.19.0 or later.
+
 ## 4.5.4
 
 ### Patch Changes
