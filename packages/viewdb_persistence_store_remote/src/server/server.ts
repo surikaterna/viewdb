@@ -23,6 +23,7 @@ interface ConsumerCallbacks {
 interface SharedObserver {
   handle: { stop: () => void; getStats?: () => { evalCount: number; matchCount: number; rawChangedCount: number; emittedChangedCount: number } } | null;
   consumers: Map<string, ConsumerCallbacks>;
+  initialized: boolean;
 }
 
 interface ObserveRegistration {
@@ -259,7 +260,7 @@ class ViewDbSocketServer {
           if (shared) {
             // Join existing shared observer - send fresh init to this consumer
             shared.consumers.set(consumerId, consumer);
-            if (events.i) {
+            if (events.i && shared.initialized) {
               var initCursor = viewdb.collection(request.p.collection).find(decoratedQuery);
               if (readPreference && initCursor.setReadPreference) {
                 initCursor.setReadPreference(readPreference);
@@ -288,14 +289,15 @@ class ViewDbSocketServer {
                 consumer.ready = true;
                 initCursor.close(function (_err: Error | null) {});
               });
-            } else {
+            } else if (!events.i) {
               consumer.ready = true;
             }
           } else {
             // Create new shared observer
             var newShared: SharedObserver = {
               handle: null,
-              consumers: new Map()
+              consumers: new Map(),
+              initialized: false
             };
             newShared.consumers.set(consumerId, consumer);
             registry.set(key, newShared);
@@ -319,6 +321,7 @@ class ViewDbSocketServer {
 
             var observeOptions: any = {
               init: function (result: any) {
+                newShared.initialized = true;
                 newShared.consumers.forEach(function (entry) {
                   if (entry.events.i) {
                     sendChange(entry.socket, { i: { r: result } }, entry.request);
@@ -400,6 +403,13 @@ class ViewDbSocketServer {
         throw new Error('Unknown request from client: ' + _.keys(request) + ' || ' + JSON.stringify(request.p));
       }
     });
+
+    // The host constructs this server after installing the authorized query decorator.
+    // Also answer a client attached after this announcement without querying any collection.
+    socket.on('/vdb/ready/request', () => {
+      socket.emit('/vdb/ready');
+    });
+    socket.emit('/vdb/ready');
   }
 }
 
