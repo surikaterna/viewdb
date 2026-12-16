@@ -126,6 +126,38 @@ describe('Observe-Update Remote', function () {
     viewdb._getObserverStats().totalConsumerCount.should.equal(1);
   });
 
+  it('uses the joining consumer snapshot even if the shared observer initializes empty first', () => {
+    const socket = createSocket();
+    const joiningSocket = createSocket();
+    let initializeShared;
+    let finishSnapshot;
+    const viewdb = {
+      collection: () => ({
+        find: () => ({
+          observe: ({ init }) => {
+            initializeShared = init;
+            return { stop() {} };
+          },
+          toArray: (done) => {
+            finishSnapshot = done;
+          },
+          close: (done) => done(null)
+        })
+      })
+    };
+    new ViewDbSocketServer(viewdb, socket);
+    new ViewDbSocketServer(viewdb, joiningSocket);
+    socket.trigger('/vdb/request', observeRequest(1, 'active', {}));
+    joiningSocket.trigger('/vdb/request', observeRequest(2, 'joining', {}));
+    initializeShared([]); // The oplog observer reports an initial read failure as empty.
+    const rows = [{ _id: 'present' }];
+    finishSnapshot(null, rows);
+    expect(joiningSocket.emittedResponses).toEqual([
+      { i: 2, p: { handle: 'joining' } },
+      { i: 2, p: { changes: [{ i: { r: rows } }] } }
+    ]);
+  });
+
   it.each(['stop', 'disconnect'])('cancels retries for a failed shared snapshot on %s', (end) => {
     vi.useFakeTimers();
     const viewdb = new ViewDb();

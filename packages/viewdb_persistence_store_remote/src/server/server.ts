@@ -290,14 +290,10 @@ class ViewDbSocketServer {
             const cursor = createCursor();
             var observeOptions: any = {
               init: function (result: any) {
-                newShared.consumers.forEach(function (entry) {
-                  if (entry.ready) return;
-                  clearTimeout(entry.snapshotRetry);
-                  entry.ready = true;
-                  if (entry.events.i) {
-                    sendChange(entry.socket, { i: { r: result } }, entry.request);
-                  }
-                });
+                // Joining consumers establish their baseline with their own snapshot read.
+                if (newShared.consumers.get(consumerId) !== consumer || consumer.ready) return;
+                consumer.ready = true;
+                if (events.i) sendChange(socket, { i: { r: result } }, request);
               },
               added: function (e: any, index: number) {
                 newShared.consumers.forEach(function (entry) {

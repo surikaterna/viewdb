@@ -295,6 +295,9 @@ it('recovers readiness after late attachment and supports a client using legacy 
   await expect(Promise.all([read(attached), read(legacy)])).resolves.toEqual([[{ _id: 'sailing', held: false }], [{ _id: 'sailing', held: false }]]);
 
   const snapshot = vi.fn();
+  // Model stores that initialize synchronously, before the server acknowledges the handle.
+  const collection = database.collection('sailings');
+  vi.spyOn(collection, '_getDocuments').mockImplementation((_query, done) => done(null, collection._documents.slice()));
   const observer = legacy.collection('sailings').find({}).observe({ init: snapshot });
   await vi.waitFor(() => expect(snapshot).toHaveBeenCalledExactlyOnceWith([{ _id: 'sailing', held: false }]));
   const disconnected = once(legacyPeer, 'disconnect');

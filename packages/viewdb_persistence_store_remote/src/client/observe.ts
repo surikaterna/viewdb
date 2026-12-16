@@ -28,7 +28,6 @@ var buildParams = function (defaults: any, query: any, collection: any): any {
 
 class Observer {
   constructor(collection: any, options: any, query: any) {
-    let registered = false;
     let stopped = false;
     var events = {
       i: !_.isNil(options.init),
@@ -41,7 +40,6 @@ class Observer {
     var params = buildParams({ events: events }, query, collection);
     let currentHandle: { stop: () => void };
     const startObserver = () => {
-      registered = false;
       currentHandle = collection._client.subscribe(params, (err: Error | null, result: any) => {
         if (stopped) return;
         if (err) {
@@ -49,8 +47,7 @@ class Observer {
           startObserver();
           return;
         }
-        if (result.handle) registered = true;
-        if (!registered && !collection._client.waitsForReadiness) return;
+        // The transport correlates changes with this subscription even before its handle arrives.
         for (const change of result.changes ?? []) {
           if (stopped) break;
           if (change.i) options.init?.(change.i.r);
