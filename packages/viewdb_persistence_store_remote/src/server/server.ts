@@ -19,11 +19,14 @@ interface ConsumerCallbacks {
   events: { i?: boolean; a?: boolean; r?: boolean; c?: boolean; m?: boolean };
   ready: boolean;
   snapshotRetry?: ReturnType<typeof setTimeout>;
+  startSnapshot?: () => void;
 }
 
 interface SharedObserver {
   handle: { stop: () => void; getStats?: () => { evalCount: number; matchCount: number; rawChangedCount: number; emittedChangedCount: number } } | null;
   consumers: Map<string, ConsumerCallbacks>;
+  initialized: boolean;
+  revision: number;
 }
 
 interface ObserveRegistration {
@@ -284,18 +287,30 @@ class ViewDbSocketServer {
           } else {
             const newShared: SharedObserver = {
               handle: null,
-              consumers: new Map([[consumerId, consumer]])
+              consumers: new Map([[consumerId, consumer]]),
+              initialized: false,
+              revision: 0
             };
             registry.set(key, newShared);
             const cursor = createCursor();
             var observeOptions: any = {
               init: function (result: any) {
-                // Joining consumers establish their baseline with their own snapshot read.
-                if (newShared.consumers.get(consumerId) !== consumer || consumer.ready) return;
-                consumer.ready = true;
-                if (events.i) sendChange(socket, { i: { r: result } }, request);
+                newShared.initialized = true;
+                if (newShared.consumers.get(consumerId) === consumer && !consumer.ready) {
+                  consumer.ready = true;
+                  if (events.i) sendChange(socket, { i: { r: result } }, request);
+                }
+                // Read after initialization has returned (the backing store may still be attaching its listener).
+                queueMicrotask(() => {
+                  newShared.consumers.forEach((entry) => {
+                    const start = entry.startSnapshot;
+                    entry.startSnapshot = undefined;
+                    start?.();
+                  });
+                });
               },
               added: function (e: any, index: number) {
+                newShared.revision++;
                 newShared.consumers.forEach(function (entry) {
                   if (entry.ready && entry.events.a) {
                     sendChange(entry.socket, { a: { e: e, i: index } }, entry.request);
@@ -303,6 +318,7 @@ class ViewDbSocketServer {
                 });
               },
               removed: function (e: any, index: number) {
+                newShared.revision++;
                 newShared.consumers.forEach(function (entry) {
                   if (entry.ready && entry.events.r) {
                     sendChange(entry.socket, { r: { e: e, i: index } }, entry.request);
@@ -310,6 +326,7 @@ class ViewDbSocketServer {
                 });
               },
               changed: function (asis: any, tobe: any, index: number) {
+                newShared.revision++;
                 newShared.consumers.forEach(function (entry) {
                   if (entry.ready && entry.events.c) {
                     sendChange(entry.socket, { c: { o: asis, n: tobe, i: index } }, entry.request);
@@ -317,6 +334,7 @@ class ViewDbSocketServer {
                 });
               },
               moved: function (e: any, oldIndex: number, newIndex: number) {
+                newShared.revision++;
                 newShared.consumers.forEach(function (entry) {
                   if (entry.ready && entry.events.m) {
                     sendChange(entry.socket, { m: { e: e, o: oldIndex, n: newIndex } }, entry.request);
@@ -355,11 +373,12 @@ class ViewDbSocketServer {
             const readSnapshot = (retryDelay: number) => {
               if (!needsSnapshot()) return;
               const cursor = createCursor();
+              const revision = shared.revision;
               cursor.toArray((err: Error | null, result: any) => {
                 cursor.close(() => {});
                 if (!needsSnapshot()) return;
-                if (err) {
-                  // Keep deltas gated until this consumer has a baseline. No new registration is needed.
+                if (err || shared.revision !== revision) {
+                  // A delta during the read may not be reflected in the snapshot. Read again before enabling delivery.
                   consumer.snapshotRetry = setTimeout(() => readSnapshot(Math.min(retryDelay * 2, 5000)), retryDelay);
                   return;
                 }
@@ -367,7 +386,8 @@ class ViewDbSocketServer {
                 sendChange(socket, { i: { r: result } }, request);
               });
             };
-            readSnapshot(100);
+            if (shared.initialized) readSnapshot(100);
+            else consumer.startSnapshot = () => readSnapshot(100);
           }
         });
       } else if (request.p['observe.stop']) {

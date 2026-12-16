@@ -94,7 +94,7 @@ class HybridObserver {
     this._reconciledCache = [];
 
     // make sure refresh is only called once every x ms
-    var _refresh = _.throttle(this.refresh.bind(this), collectionOptions.throttleObserveRefresh);
+    var _refresh = _.throttle(() => this.refresh(), collectionOptions.throttleObserveRefresh);
 
     var remoteOptions = buildOptions(this._remoteCache, _refresh, this._removed, true);
     if (!this._getCache) {
@@ -103,10 +103,9 @@ class HybridObserver {
     } else {
       this._getCache(function (err: Error | null, data: any) {
         if (stopped) return;
-        if (data) {
-          self._remoteCache.concat(data);
-          self.refresh();
-          delete remoteOptions.init;
+        if (!err && data) {
+          pushArray(self._remoteCache, data);
+          self.refresh(false);
         }
         if (!stopped) self._remoteHandle = self._remoteCursor.observe(remoteOptions);
       });
@@ -131,7 +130,7 @@ class HybridObserver {
     } as any;
   }
 
-  refresh(): void {
+  refresh(updateCache = true): void {
     var self = this;
     var remoteCache = this._remoteCache;
     if (this._removed.length > 0) {
@@ -161,7 +160,7 @@ class HybridObserver {
       );
     }
 
-    if (this._cacheCallback && this._getCache) {
+    if (updateCache && this._cacheCallback && this._getCache) {
       this._cacheCallback(remoteCache);
     }
   }

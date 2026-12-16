@@ -3,6 +3,39 @@ var LocalCursor = require('viewdb').Cursor;
 var should = require('should');
 
 describe('Cursor', function () {
+  it.each(['local', 'remote'])('publishes the cache after the read callback when %s finishes last', (last) => {
+    const row = { _id: 'sailing', held: true };
+    let finish;
+    const make = (name, rows) =>
+      new LocalCursor(null, {}, null, (_query, done) => {
+        if (name === last) finish = () => done(null, rows);
+        else done(null, rows);
+      });
+    let cached;
+    const cursor = new Cursor(
+      {},
+      make('local', []),
+      make('remote', [row]),
+      {},
+      {
+        cacheQueries: true,
+        getCachedData: (_query, _skip, _limit, _sort, _project, done) => done(null, cached),
+        onCacheUpdateCallback: (_query, _skip, _limit, _sort, _project, rows) => {
+          cached = rows;
+        }
+      }
+    );
+    const readInside = vi.fn();
+    cursor.toArray(() => cursor.toArray(readInside));
+    finish();
+    expect(readInside).not.toHaveBeenCalled();
+    finish();
+    expect(readInside).toHaveBeenCalledExactlyOnceWith(null, [row]);
+    const readAfter = vi.fn();
+    cursor.toArray(readAfter);
+    expect(readAfter).toHaveBeenCalledExactlyOnceWith(null, [row]);
+  });
+
   it('#toArray should return remote', () =>
     new Promise((resolve, reject) => {
       var lcursor = new LocalCursor(null, {}, null, function (query, callback) {

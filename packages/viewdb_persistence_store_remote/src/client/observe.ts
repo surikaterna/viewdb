@@ -1,5 +1,6 @@
 import _ = require('lodash');
 import { v4 as uuid } from 'uuid';
+import { legacySocketReconnected } from '../types';
 
 var buildParams = function (defaults: any, query: any, collection: any): any {
   var skip: any, limit: any, sort: any, project: any;
@@ -39,17 +40,18 @@ class Observer {
 
     var params = buildParams({ events: events }, query, collection);
     let currentHandle: { stop: () => void };
+    let generation = 0;
     const startObserver = () => {
+      const active = ++generation;
       currentHandle = collection._client.subscribe(params, (err: Error | null, result: any) => {
-        if (stopped) return;
+        if (stopped || active !== generation) return;
         if (err) {
-          currentHandle.stop();
-          startObserver();
+          if (err === legacySocketReconnected) startObserver();
           return;
         }
         // The transport correlates changes with this subscription even before its handle arrives.
         for (const change of result.changes ?? []) {
-          if (stopped) break;
+          if (stopped || active !== generation) break;
           if (change.i) options.init?.(change.i.r);
           else if (change.a) options.added?.(change.a.e, change.a.i);
           else if (change.r) options.removed?.(change.r.e, change.r.i);

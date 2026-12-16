@@ -4,6 +4,40 @@ var should = require('should');
 var Cursor = require('viewdb').Cursor;
 
 describe('Store', function () {
+  it.each([false, true])('initializes a read-then-observe consumer with rows (warm cache: %s)', async (warm) => {
+    const local = new LocalStore();
+    const remote = new LocalStore();
+    const before = { _id: 'sailing', held: false };
+    const after = { ...before, held: true };
+    remote.collection('alfa').save(before);
+    const collection = new Store(local, remote, { cacheQueries: true, localFirst: false, throttleObserveRefresh: 0 }).collection('alfa');
+    const read = (callback) => collection.find({}).toArray(callback);
+    if (warm) await new Promise((resolve) => read(resolve));
+    if (warm) remote.collection('alfa').save(after);
+    let handle;
+    const initial = vi.fn();
+    const changed = vi.fn();
+    try {
+      await new Promise((resolve) => {
+        read(() => {
+          handle = collection.find({}).observe({
+            init: (rows) => {
+              initial(rows);
+              resolve();
+            },
+            changed
+          });
+        });
+      });
+      expect(initial).toHaveBeenCalledExactlyOnceWith([expect.objectContaining(before)]);
+      if (warm) {
+        await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(before), expect.objectContaining(after), 0));
+      }
+    } finally {
+      handle?.stop();
+    }
+  });
+
   it('should cache', () =>
     new Promise((resolve, reject) => {
       var localStore = new LocalStore();

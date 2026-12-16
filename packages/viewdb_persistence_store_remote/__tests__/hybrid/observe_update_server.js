@@ -126,10 +126,12 @@ describe('Observe-Update Remote', function () {
     viewdb._getObserverStats().totalConsumerCount.should.equal(1);
   });
 
-  it('uses the joining consumer snapshot even if the shared observer initializes empty first', () => {
+  it.each([[[]], [[{ _id: 'present', held: true }]]])('reads the joining snapshot only after the shared baseline %j', async (baseline) => {
     const socket = createSocket();
     const joiningSocket = createSocket();
     let initializeShared;
+    const abandonedSocket = createSocket();
+    let snapshot = [{ _id: 'present', held: false }];
     let finishSnapshot;
     const viewdb = {
       collection: () => ({
@@ -139,7 +141,8 @@ describe('Observe-Update Remote', function () {
             return { stop() {} };
           },
           toArray: (done) => {
-            finishSnapshot = done;
+            const captured = snapshot;
+            finishSnapshot = () => done(null, captured);
           },
           close: (done) => done(null)
         })
@@ -149,17 +152,60 @@ describe('Observe-Update Remote', function () {
     new ViewDbSocketServer(viewdb, joiningSocket);
     socket.trigger('/vdb/request', observeRequest(1, 'active', {}));
     joiningSocket.trigger('/vdb/request', observeRequest(2, 'joining', {}));
-    initializeShared([]); // The oplog observer reports an initial read failure as empty.
-    const rows = [{ _id: 'present' }];
-    finishSnapshot(null, rows);
+    new ViewDbSocketServer(viewdb, abandonedSocket);
+    abandonedSocket.trigger('/vdb/request', observeRequest(3, 'abandoned', {}));
+    abandonedSocket.trigger('/vdb/request', { i: 4, p: { 'observe.stop': { h: 'abandoned' } } });
+    expect(finishSnapshot).toBeUndefined();
+    const rows = [{ _id: 'present', held: true }];
+    snapshot = rows;
+    initializeShared(baseline); // The oplog observer also reports read failure as empty.
+    await new Promise(queueMicrotask);
+    finishSnapshot();
+    expect(abandonedSocket.emittedResponses).toEqual([{ i: 3, p: { handle: 'abandoned' } }]);
     expect(joiningSocket.emittedResponses).toEqual([
       { i: 2, p: { handle: 'joining' } },
       { i: 2, p: { changes: [{ i: { r: rows } }] } }
     ]);
   });
 
-  it.each(['stop', 'disconnect'])('cancels retries for a failed shared snapshot on %s', (end) => {
+  it('refreshes a joining snapshot if a live delta arrives while its read is pending', async () => {
+    const viewdb = new ViewDb();
+    const collection = viewdb.collection('dollhouse');
+    const original = { _id: 'same', held: false };
+    const updated = { ...original, held: true };
+    collection.insert(original);
+    const socket = createSocket();
+    const joiningSocket = createSocket();
+    new ViewDbSocketServer(viewdb, socket);
+    new ViewDbSocketServer(viewdb, joiningSocket);
+    socket.trigger('/vdb/request', observeRequest(1, 'active', {}));
+    const flush = () => new Promise((resolve) => process.nextTick(resolve));
+    await flush();
     vi.useFakeTimers();
+    let finish;
+    vi.spyOn(collection, '_getDocuments').mockImplementationOnce((_query, done) => {
+      finish = () => done(null, [original]);
+    });
+    try {
+      joiningSocket.trigger('/vdb/request', observeRequest(2, 'joining', {}));
+      collection.save(updated);
+      await flush();
+      finish();
+      expect(joiningSocket.emittedResponses).toEqual([{ i: 2, p: { handle: 'joining' } }]);
+      await vi.advanceTimersByTimeAsync(100);
+      await flush();
+      expect(joiningSocket.emittedResponses).toEqual([
+        { i: 2, p: { handle: 'joining' } },
+        { i: 2, p: { changes: [{ i: { r: [updated] } }] } }
+      ]);
+    } finally {
+      joiningSocket.trigger('disconnect');
+      socket.trigger('disconnect');
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['stop', 'disconnect'])('cancels retries for a failed shared snapshot on %s', async (end) => {
     const viewdb = new ViewDb();
     const collection = viewdb.collection('dollhouse');
     const socket = createSocket();
@@ -169,6 +215,8 @@ describe('Observe-Update Remote', function () {
     new ViewDbSocketServer(viewdb, joiningSocket);
     const query = { _id: 'same' };
     socket.trigger(requestEvent, observeRequest(1, 'active', query));
+    await new Promise((resolve) => process.nextTick(resolve));
+    vi.useFakeTimers();
     const read = vi.spyOn(collection, '_getDocuments').mockImplementation((_query, done) => done(new Error('snapshot read interrupted')));
     try {
       joiningSocket.trigger(requestEvent, observeRequest(2, 'joining', query));

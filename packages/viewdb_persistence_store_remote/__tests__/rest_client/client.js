@@ -86,6 +86,47 @@ describe('RestClient', function () {
       }, 15);
     }));
 
+  it('keeps the prior snapshot on poll failure and resumes with deltas on the next success', () => {
+    vi.useFakeTimers();
+    const restClient = new Client('http://www.example.com', {}, testOptions);
+    const pending = [];
+    vi.spyOn(restClient, 'request').mockImplementation((_payload, done) => pending.push(done));
+    const a = { _id: 'a', held: false };
+    const b = { _id: 'b', held: false };
+    const held = { ...b, held: true };
+    const init = vi.fn();
+    const added = vi.fn();
+    const changed = vi.fn();
+    const removed = vi.fn();
+    const handle = new Store(restClient).collection('party').find({}).observe({ init, added, changed, removed });
+    try {
+      pending.shift()(null, [a, b]);
+      expect(init).toHaveBeenCalledExactlyOnceWith([a, b]);
+      vi.advanceTimersByTime(testOptions.pollInterval);
+      pending.shift()(new Error('temporary HTTP failure'));
+      expect(pending).toEqual([]);
+      expect(removed).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(testOptions.pollInterval);
+      pending.shift()(null, [a, held]);
+      expect(changed).toHaveBeenCalledExactlyOnceWith(b, held, 1);
+      expect(added).not.toHaveBeenCalled();
+      expect(init).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(testOptions.pollInterval);
+      pending.shift()(null, []);
+      expect(removed.mock.calls).toEqual([
+        [a, 0],
+        [held, 0]
+      ]);
+      vi.advanceTimersByTime(testOptions.pollInterval);
+      handle.stop();
+      pending.shift()(null, [a]);
+      expect(added).not.toHaveBeenCalled();
+    } finally {
+      handle.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it('#observe should notify changes', () =>
     new Promise((resolve, reject) => {
       const restClient = new Client('http://www.example.com', {}, testOptions);

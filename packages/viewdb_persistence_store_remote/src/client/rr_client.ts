@@ -1,5 +1,5 @@
 import debug = require('debug');
-import type { SocketClientOptions, VdbReadinessState, VdbSocket } from '../types';
+import { legacySocketReconnected, type SocketClientOptions, type VdbReadinessState, type VdbSocket } from '../types';
 
 const warn = debug('viewdb:warn');
 let nextRequestId = 10;
@@ -90,7 +90,7 @@ class Client {
     const outstanding = Array.from(this.requests.values());
     this.requests.clear();
     for (const request of outstanding) {
-      if (request.subscription) request.callback?.(new Error('reconnected'));
+      if (request.subscription) request.callback?.(legacySocketReconnected);
     }
   }
 
