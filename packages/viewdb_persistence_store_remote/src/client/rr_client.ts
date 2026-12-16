@@ -2,7 +2,12 @@ import debug = require('debug');
 import type { SocketClientOptions, VdbReadinessState, VdbSocket } from '../types';
 
 const warn = debug('viewdb:warn');
-let nextRequestId = 10;
+const requestIds = new WeakMap<VdbSocket, number>();
+function nextRequestId(socket: VdbSocket): number {
+  const id = requestIds.get(socket) ?? 10;
+  requestIds.set(socket, id + 1);
+  return id;
+}
 type Reply = (err: Error | null, result?: any) => void;
 
 interface Request {
@@ -18,7 +23,6 @@ class Client {
   private requests = new Map<number, Request>();
   private state: VdbReadinessState = 'disconnected';
   private timer?: ReturnType<typeof setTimeout>;
-  private legacyRequestId = 10;
 
   constructor(
     socket?: VdbSocket,
@@ -38,7 +42,6 @@ class Client {
     }
     this.close();
     this.socket = socket;
-    this.legacyRequestId = 10;
     const receive = (response: { i: number; p?: unknown; e?: string }) => {
       if (this.socket === socket) this.onResponse(response);
     };
@@ -75,8 +78,9 @@ class Client {
 
   request(payload: Record<string, any>, callback?: Reply, persistent = false): number {
     // Unsent registrations are cancelled locally by their subscription handle.
+    if (payload['observe.stop'] && !this.socket) return -1;
     if (this.waitsForReadiness && payload['observe.stop']) {
-      const id = nextRequestId++;
+      const id = nextRequestId(this.socket!);
       if (this.state === 'ready' && this.socket?.connected) this.emit(this.socket, '/vdb/request', { i: id, p: payload });
       return id;
     }
@@ -103,7 +107,7 @@ class Client {
   }
 
   private enqueue(payload: Record<string, any>, callback: Reply | undefined, subscription: boolean): Request {
-    const request = { id: this.waitsForReadiness ? nextRequestId++ : this.legacyRequestId++, payload, callback, subscription, sent: false };
+    const request = { id: nextRequestId(this.socket!), payload, callback, subscription, sent: false };
     if (this.state === 'failed' && !subscription) {
       this.fail(request, new Error('ViewDB is not ready'));
     } else {
@@ -140,7 +144,7 @@ class Client {
   private stopOnServer(socket: VdbSocket, request: Request): void {
     if (!request.sent || (this.waitsForReadiness && !socket.connected) || !request.payload.observe || !request.payload.id) return;
     // Legacy Socket.IO clients buffer both the registration and its cancellation.
-    this.emit(socket, '/vdb/request', { i: nextRequestId++, p: { 'observe.stop': { h: request.payload.id } } });
+    this.emit(socket, '/vdb/request', { i: nextRequestId(socket), p: { 'observe.stop': { h: request.payload.id } } });
   }
 
   private onResponse(response: { i: number; p?: unknown; e?: string }): void {
@@ -191,7 +195,7 @@ class Client {
       if (!request.sent) continue;
       if (request.subscription) {
         this.requests.delete(request.id);
-        request.id = nextRequestId++;
+        request.id = nextRequestId(this.socket!);
         if (request.payload.observe) request.payload = { ...request.payload, replay: true };
         request.sent = false;
         this.requests.set(request.id, request);

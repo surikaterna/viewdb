@@ -71,8 +71,8 @@ it('holds reads and subscriptions until context is applied after handler install
   }
 });
 
-it('replays old observers and releases queued reads and new observers once when the replacement server is ready', async (t) => {
-  const { connect, barrier, socket, database, remote } = await setup(t);
+it('acknowledges replay and delivers a snapshot and live hold update after delayed decorator initialization', async (t) => {
+  const { connect, barrier, socket, database, remote, states } = await setup(t);
   const sailing = () => remote.collection('sailings').find({ _id: 'sailing' });
   const first = await connect();
   const oldSnapshot = vi.fn();
@@ -111,10 +111,20 @@ it('replays old observers and releases queued reads and new observers once when 
   expect(find).not.toHaveBeenCalled();
   socket.disconnect();
   const replacement = await connect();
+  const acknowledgments = [];
+  socket.on('/vdb/response', ({ i, p }) => {
+    if (p?.handle) acknowledgments.push({ i, handle: p.handle });
+  });
+  const { promise: decoratorReady, resolve: finishDecorator } = Promise.withResolvers();
+  const handlerInstalled = decoratorReady.then((decorator) => new ViewDbSocketServer(database, replacement.peer, decorator));
   await barrier();
+  expect(socket.connected).toBe(true);
+  expect(states).toHaveBeenLastCalledWith('waiting');
   expect(replacement.requests).toEqual([]);
+  expect(acknowledgments).toEqual([]);
 
-  new ViewDbSocketServer(database, replacement.peer);
+  finishDecorator((_collection, query, done) => done(query));
+  await handlerInstalled;
   replacement.peer.emit(readyEvent); // Duplicate signal must not trigger replay.
   await vi.waitFor(() => {
     expect(oldSnapshot).toHaveBeenCalledTimes(2);
@@ -126,6 +136,7 @@ it('replays old observers and releases queued reads and new observers once when 
   const registrations = replacement.requests.filter(({ p }) => p.observe);
   expect(registrations).toHaveLength(2);
   expect(new Set(registrations.map(({ p }) => p.id)).size).toBe(2);
+  expect(acknowledgments).toEqual(registrations.map(({ i, p }) => ({ i, handle: p.id })));
   expect(replacement.requests).toHaveLength(4);
   expect(replacement.requests.map(({ context }) => context)).toEqual(['yard', 'yard', 'yard', 'yard']);
   expect(stoppedSnapshot).not.toHaveBeenCalled();
@@ -249,14 +260,20 @@ it('cancels a transport subscription that returns no stop handle', () => {
 });
 
 it('does not deliver a closed client response to another client on the same socket', async (t) => {
-  const { connect, barrier, socket, database, remote, transport } = await setup(t);
+  const { connect, barrier, socket, database } = await setup(t);
+  const transport = new SocketClient(socket);
+  const remote = new ViewDb(new Client(transport));
   const { peer } = await connect();
   const pending = new Map();
   new ViewDbSocketServer(database, peer, (_collection, query, done) => pending.set(query._id, () => done(query)));
   const obsolete = vi.fn();
   remote.collection('sailings').find({ _id: 'obsolete' }).toArray(obsolete);
+  const observer = remote.collection('sailings').find({}).observe({ init: vi.fn() });
   await vi.waitFor(() => expect(pending.has('obsolete')).toBe(true));
   transport.close();
+  observer.stop();
+  await barrier();
+  expect(database._getObserverStats().totalConsumerCount).toBe(0);
   const next = new SocketClient(socket, { readiness: {} });
   t.onTestFinished(() => next.close());
   const current = vi.fn();
@@ -268,6 +285,20 @@ it('does not deliver a closed client response to another client on the same sock
   expect(current).not.toHaveBeenCalled();
   pending.get('sailing')();
   await vi.waitFor(() => expect(current).toHaveBeenCalledExactlyOnceWith(null, [{ _id: 'sailing', held: false }]));
+});
+
+it('never announces readiness when context restoration rejects', async (t) => {
+  const { connect, barrier, database, remote, states } = await setup(t, 250);
+  const { peer, requests } = await connect();
+  const { promise, reject } = Promise.withResolvers();
+  new ViewDbSocketServer(database, peer, undefined, undefined, undefined, undefined, promise);
+  const read = vi.fn();
+  remote.collection('sailings').find({}).toArray(read);
+  reject(new Error('context rejected'));
+  await barrier();
+  await vi.waitFor(() => expect(read).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'Timed out waiting for ViewDB readiness' })));
+  expect(states.mock.calls.map(([state]) => state)).toEqual(['waiting', 'failed']);
+  expect(requests).toEqual([]);
 });
 
 it('recovers readiness after late attachment and supports a client using legacy reconnect', async (t) => {
