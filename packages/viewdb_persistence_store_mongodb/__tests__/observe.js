@@ -33,28 +33,24 @@ describe('Observe', function () {
     await _mongoClient.close();
   });
 
-  it('#observe with query and update', () =>
-    new Promise((resolve, reject) => {
-      var store = getVDb();
-      store.open().then(function () {
-        var cursor = store.collection(COLLECTION_NAME).find({ _id: 'echo' });
-        var handle = cursor.observe({
-          added: function (x) {
-            expect(x.age).toBe(10);
-            expect(x._id).toBe('echo');
-          },
-          changed: function (asis, tobe) {
-            expect(asis.age).toBe(10);
-            expect(tobe.age).toBe(100);
-            handle.stop();
-            resolve();
-          }
-        });
-        store.collection(COLLECTION_NAME).insert({ _id: 'echo', age: 10 }, function () {
-          store.collection(COLLECTION_NAME).save({ _id: 'echo', age: 100 }, function () {});
-        });
-      });
-    }));
+  it('#observe with query and update', async () => {
+    const store = getVDb();
+    await store.open();
+    const collection = store.collection(COLLECTION_NAME);
+    const original = { _id: 'echo', age: 10 };
+    const updated = { ...original, age: 100 };
+    const added = vi.fn();
+    const changed = vi.fn();
+    const handle = collection.find({ _id: original._id }).observe({ added, changed });
+    try {
+      await collection.insert(original);
+      await vi.waitFor(() => expect(added).toHaveBeenCalledExactlyOnceWith(original, 0));
+      await collection.save(updated);
+      await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(original, updated, 0));
+    } finally {
+      await handle.stop();
+    }
+  });
   it('#observe with insert', () =>
     new Promise((resolve, reject) => {
       var handle;
@@ -72,28 +68,23 @@ describe('Observe', function () {
         collection.insert({ _id: 'echo' });
       });
     }));
-  it('#observe with remove', () =>
-    new Promise((resolve, reject) => {
-      var realDone = _.after(2, resolve);
-      var store = getVDb();
-      store.open().then(function () {
-        var cursor = store.collection(COLLECTION_NAME).find({});
-        var handle = cursor.observe({
-          added: function (x) {
-            expect(x._id).toBe('echo');
-            realDone();
-          },
-          removed: function () {
-            handle.stop();
-            realDone();
-          }
-        });
-        var coll = store.collection(COLLECTION_NAME);
-        coll.insert({ _id: 'echo' }, function () {
-          coll.remove({ _id: 'echo' }, function () {});
-        });
-      });
-    }));
+  it('#observe with remove', async () => {
+    const store = getVDb();
+    await store.open();
+    const collection = store.collection(COLLECTION_NAME);
+    const document = { _id: 'echo' };
+    const added = vi.fn();
+    const removed = vi.fn();
+    const handle = collection.find({}).observe({ added, removed });
+    try {
+      await collection.insert(document);
+      await vi.waitFor(() => expect(added).toHaveBeenCalledExactlyOnceWith(document, 0));
+      await collection.remove({ _id: document._id });
+      await vi.waitFor(() => expect(removed).toHaveBeenCalledExactlyOnceWith(document, 0));
+    } finally {
+      await handle.stop();
+    }
+  });
   it('#observe with query and insert', () =>
     new Promise((resolve, reject) => {
       var store = getVDb();
