@@ -244,6 +244,16 @@ class ViewDbSocketServer {
           var effectiveLimit = _.isNumber(request.p.limit) ? request.p.limit : globalLimit && _.isNumber(globalLimit) ? globalLimit : undefined;
 
           var consumerId = _socketId + ':' + observeId;
+          // A replay needs an initial result and deltas from the same backing observer.
+          var key = observeKey(
+            request.p.collection,
+            decoratedQuery,
+            request.p.sort,
+            effectiveLimit,
+            request.p.skip,
+            request.p.project,
+            request.p.replay === true ? consumerId : undefined
+          );
           var events = request.p.events || { i: true, a: true, r: true, c: true, m: true };
 
           var consumer: ConsumerCallbacks = {
