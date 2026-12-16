@@ -28,13 +28,33 @@ class Observer {
   _rawChangedCount: number = 0;
   _emittedChangedCount: number = 0;
   _disposed: boolean = false;
+  private initialRetry?: ReturnType<typeof setTimeout>;
 
   constructor(query: any, queryOptions: any, collection: any, options: any, oplogListener?: any) {
     var self = this;
     self._queryOptions = queryOptions;
 
     if (!oplogListener) {
-      return new LegacyObserver(query, queryOptions, collection, options) as any;
+      if (queryOptions.project?._id !== 0) return new LegacyObserver(query, queryOptions, collection, options) as any;
+
+      // Keep MongoDB's identity in the diff, but never expose it to this subscriber.
+      const hideId = (row: any) => _.omit(row, '_id');
+      const source = {
+        on: collection.on.bind(collection),
+        removeListener: collection.removeListener.bind(collection),
+        _getDocuments: (request: any, done: any) => {
+          const project = _.omit(request.project, '_id');
+          collection._getDocuments({ ...request, project }, done);
+        }
+      };
+      return new LegacyObserver(query, queryOptions, source, {
+        ...options,
+        init: options.init && ((rows: any[]) => options.init(rows.map(hideId))),
+        added: options.added && ((row: any, index: number) => options.added(hideId(row), index)),
+        removed: options.removed && ((row: any, index: number) => options.removed(hideId(row), index)),
+        changed: options.changed && ((before: any, after: any, index: number) => options.changed(hideId(before), hideId(after), index)),
+        moved: options.moved && ((row: any, from: number, to: number) => options.moved(hideId(row), from, to))
+      }) as any;
     }
     var namespace = collection._collection.s.namespace;
     this._query = query;
@@ -60,6 +80,7 @@ class Observer {
     var dispose = function () {
       if (self._disposed) return Promise.resolve();
       self._disposed = true;
+      clearTimeout(self.initialRetry);
       if (self._flushTimer) {
         clearTimeout(self._flushTimer);
         self._flushTimer = null;
@@ -82,11 +103,15 @@ class Observer {
 
   loadInitial(cb: () => void): void {
     var self = this;
-    var newQuery = _.merge(this._query, self._queryOptions);
+    var newQuery = { ...this._query, ...this._queryOptions };
     this._collection._getDocuments(newQuery, function (err: Error | null, result?: any[]) {
       if (self._disposed) return;
+      if (err) {
+        self.initialRetry = setTimeout(() => self.loadInitial(cb), 1000);
+        return;
+      }
       if (self._options.init) {
-        self._options.init(result || []);
+        self._options.init(result!);
       } else {
         merge(null, result, _.defaults({ comparatorId: comparator }, self._options));
       }
