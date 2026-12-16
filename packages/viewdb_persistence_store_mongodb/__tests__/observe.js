@@ -1,4 +1,3 @@
-var _ = require('lodash');
 var MongoClient = require('mongodb').MongoClient;
 var ViewDb = require('viewdb');
 var Store = require('../dist/store');
@@ -85,52 +84,44 @@ describe('Observe', function () {
       await handle.stop();
     }
   });
-  it('#observe with query and insert', () =>
-    new Promise((resolve, reject) => {
-      var store = getVDb();
-      store.open().then(function () {
-        store.collection(COLLECTION_NAME).insert({ _id: 'echo1' }, function () {
-          var cursor = store.collection(COLLECTION_NAME).find({ _id: 'echo2' });
-          var handle = cursor.observe({
-            added: function (x) {
-              expect(x._id).toBe('echo2');
-              resolve();
-              handle.stop();
-            }
-          });
-        });
-        store.collection(COLLECTION_NAME).insert({ _id: 'echo4' }, function () {
-          store.collection(COLLECTION_NAME).insert({ _id: 'echo2' });
-        });
-      });
-    }));
-  it('#observe with query and skip', () =>
-    new Promise((resolve, reject) => {
-      var store = getVDb();
-      store.open().then(function () {
-        store.collection(COLLECTION_NAME).insert({ _id: 'echo' });
-        store.collection(COLLECTION_NAME).insert({ _id: 'echo2' });
-        store.collection(COLLECTION_NAME).insert({ _id: 'echo3' });
-        var cursor = store.collection(COLLECTION_NAME).find({});
-        var skip = 0;
-        var handle;
-        cursor.limit(1);
-        var realDone = _.after(3, function () {
-          cursor.toArray(function (err, res) {
-            expect(res).toHaveLength(0);
-            handle.stop();
-            resolve();
-          });
-        });
-
-        handle = cursor.observe({
-          added: function () {
-            cursor.skip(++skip);
-            realDone();
-          }
-        });
-      });
-    }));
+  it('#observe with query and insert', async () => {
+    const store = getVDb();
+    await store.open();
+    const collection = store.collection(COLLECTION_NAME);
+    await collection.insert({ _id: 'echo1' });
+    const added = vi.fn();
+    const document = { _id: 'echo2' };
+    const handle = collection.find({ _id: document._id }).observe({ added });
+    try {
+      await collection.insert({ _id: 'echo4' });
+      await collection.insert(document);
+      await vi.waitFor(() => expect(added).toHaveBeenCalledExactlyOnceWith(document, 0));
+    } finally {
+      await handle.stop();
+    }
+  });
+  it('#observe with query and skip', async () => {
+    const store = getVDb();
+    await store.open();
+    const collection = store.collection(COLLECTION_NAME);
+    const rows = ['echo', 'echo2', 'echo3'].map((_id) => ({ _id }));
+    await collection.insert(rows);
+    const cursor = collection.find({}).sort({ _id: 1 }).limit(1);
+    const added = vi.fn();
+    const removed = vi.fn();
+    const handle = cursor.observe({ added, removed });
+    try {
+      for (const [index, document] of rows.entries()) {
+        await vi.waitFor(() => expect(added).toHaveBeenNthCalledWith(index + 1, document, 0));
+        cursor.skip(index + 1);
+        await vi.waitFor(() => expect(removed).toHaveBeenNthCalledWith(index + 1, document, 0));
+      }
+      expect(added).toHaveBeenCalledTimes(rows.length);
+      expect(await cursor.toArray()).toEqual([]);
+    } finally {
+      await handle.stop();
+    }
+  });
 
   it('#oplog observe keeps cache index in sync after remove shifts and update', () => {
     var buildDoc = function (id) {

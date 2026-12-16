@@ -10,8 +10,8 @@ class Cursor {
   _collection: any;
 
   constructor(collection: any, query: any, options: any, cursor: FindCursor<MongoDocument>, oplogListener?: any) {
-    this._query = query;
-    this._queryOptions = options || {};
+    this._query = { ...options, ...query };
+    this._queryOptions = this._query;
     this._cursor = cursor;
     this._oplogListener = oplogListener;
     this._collection = collection;
