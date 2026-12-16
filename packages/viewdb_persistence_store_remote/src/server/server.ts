@@ -421,10 +421,15 @@ class ViewDbSocketServer {
     };
     socket.on('/vdb/ready/request', ready);
     if (contextReady) {
-      void contextReady.then(() => {
-        canAnnounce = true;
-        ready();
-      });
+      void contextReady.then(
+        () => {
+          canAnnounce = true;
+          ready();
+        },
+        (error) => {
+          if (!_disconnected) LOG.warn('ViewDB context restoration failed: %s', error);
+        }
+      );
     } else ready();
   }
 }
