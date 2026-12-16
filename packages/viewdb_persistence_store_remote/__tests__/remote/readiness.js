@@ -156,6 +156,40 @@ it('fails queued reads on readiness timeout and recovers active observers on a f
   expect(database._getObserverStats().totalConsumerCount).toBe(0);
 });
 
+it('retries one failed shared initial read for all waiting observers', async (t) => {
+  const { connect, barrier, database, remote } = await setup(t);
+  const { peer } = await connect();
+  new ViewDbSocketServer(database, peer);
+  const collection = database.collection('sailings');
+  const originalRead = collection._getDocuments.bind(collection);
+  let finishInitial;
+  let finishRetry;
+  const reads = vi.spyOn(collection, '_getDocuments').mockImplementation((query, done) => {
+    if (!finishInitial) finishInitial = done;
+    else finishRetry = () => originalRead(query, done);
+  });
+  const snapshots = Array.from({ length: 4 }, () => vi.fn());
+  const subscribe = (init) => {
+    const handle = remote.collection('sailings').find({}).observe({ init });
+    t.onTestFinished(() => handle.stop());
+  };
+  subscribe(snapshots[0]);
+  await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+  subscribe(snapshots[1]);
+  await barrier();
+  expect(reads).toHaveBeenCalledTimes(1);
+  finishInitial(new Error('initial database read interrupted'));
+  subscribe(snapshots[2]);
+  await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(2));
+  subscribe(snapshots[3]);
+  await barrier();
+  expect(reads).toHaveBeenCalledTimes(2);
+  finishRetry();
+  await vi.waitFor(() => {
+    for (const snapshot of snapshots) expect(snapshot).toHaveBeenCalledExactlyOnceWith([{ _id: 'sailing', held: false }]);
+  });
+});
+
 it('reconciles cached rows with the current snapshot and does not subscribe after stopping during cache lookup', async (t) => {
   const { connect, barrier, socket, database, remote } = await setup(t);
   const sailing = () => remote.collection('sailings').find({});

@@ -33,7 +33,7 @@ class HybridStore {
   _remote: any;
   _options: HybridStoreOptions;
   _collections: Record<string, any>;
-  private activeCache = new Map<object, { key: string; collection: any; rows: { _id: string }[] }>();
+  private activeCache = new Map<object, { key: string; collection: any; ids: string[] }>();
 
   constructor(local: any, remote: any, options?: Partial<HybridStoreOptions>) {
     this._local = local;
@@ -98,14 +98,14 @@ class HybridStore {
 
     const activeQueries = new Set<string>();
     const activeDocuments = new Map<any, Set<string>>();
-    this.activeCache.forEach(({ key, collection, rows }) => {
+    this.activeCache.forEach(({ key, collection, ids: retained }) => {
       activeQueries.add(key);
       let ids = activeDocuments.get(collection);
       if (!ids) {
         ids = new Set();
         activeDocuments.set(collection, ids);
       }
-      for (const row of rows) ids.add(row._id);
+      for (const id of retained) ids.add(id);
     });
 
     this._cleanCollection(this._collections[this._options.cacheCollectionName], maxTimeEpoch, activeQueries, 'createDateTime');

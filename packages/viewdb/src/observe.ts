@@ -11,6 +11,7 @@ class Observer {
   _cache: VDocument[] | null;
   _refreshPending: boolean;
   private initialized = false;
+  private initialReads = 0;
 
   constructor(query: QueryObject, queryOptions: QueryObject, collection: CollectionLike, options: ObserveOptions) {
     this._query = query;
@@ -49,6 +50,9 @@ class Observer {
       stop: function () {
         self._cache = null;
         collection.removeListener('change', listener);
+      },
+      retryInitialization: () => {
+        if (self._cache !== null && !self.initialized && self.initialReads === 0) self.refresh();
       }
     } as any;
   }
@@ -85,7 +89,10 @@ class Observer {
 
   refresh(): void {
     const self = this;
+    const initializing = !this.initialized;
+    if (initializing) this.initialReads++;
     this._collection._getDocuments(this._query, function (err: Error | null, result?: VDocument[]) {
+      if (initializing) self.initialReads--;
       if (err || self._cache === null) return;
       const initial = !self.initialized;
       self.initialized = true;

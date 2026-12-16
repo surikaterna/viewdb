@@ -21,7 +21,11 @@ interface ConsumerCallbacks {
 }
 
 interface SharedObserver {
-  handle: { stop: () => void; getStats?: () => { evalCount: number; matchCount: number; rawChangedCount: number; emittedChangedCount: number } } | null;
+  handle: {
+    stop: () => void;
+    retryInitialization?: () => void;
+    getStats?: () => { evalCount: number; matchCount: number; rawChangedCount: number; emittedChangedCount: number };
+  } | null;
   consumers: Map<string, ConsumerCallbacks>;
   initialized: boolean;
 }
@@ -257,6 +261,7 @@ class ViewDbSocketServer {
           };
 
           var shared = registry.get(key);
+          const joining = !!shared;
           if (shared) {
             // Join existing shared observer - send fresh init to this consumer
             shared.consumers.set(consumerId, consumer);
@@ -385,6 +390,7 @@ class ViewDbSocketServer {
               handle: observeId
             }
           });
+          if (joining && !shared.initialized) shared.handle?.retryInitialization?.();
         });
       } else if (request.p['observe.stop']) {
         var handle = request.p['observe.stop'].h;

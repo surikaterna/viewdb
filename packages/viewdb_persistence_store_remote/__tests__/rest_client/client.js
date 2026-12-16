@@ -86,6 +86,50 @@ describe('RestClient', function () {
       }, 15);
     }));
 
+  it.each([[[]], [[{ _id: 'b' }]]])('replaces cached hybrid rows with the first REST poll: %j', (rows) => {
+    vi.useFakeTimers();
+    const LocalStore = require('viewdb/dist/inmemory/store');
+    const HybridObserver = require('../../dist/hybrid/observe');
+    const local = new LocalStore();
+    const rest = new Client('http://www.example.com', {}, { pollInterval: 100 });
+    const remote = new Store(rest);
+    const cached = { _id: 'a' };
+    const snapshot = vi.fn();
+    const removed = vi.fn();
+    const added = vi.fn();
+    const publish = vi.fn();
+    let complete;
+    vi.spyOn(rest, 'request').mockImplementation((_payload, done) => {
+      complete = done;
+    });
+    const observer = new HybridObserver(
+      local.collection('party').find({}),
+      remote.collection('party').find({}),
+      { throttleObserveRefresh: 0 },
+      {
+        init: snapshot,
+        added,
+        removed,
+        cacheCallback: (documents) => publish(documents.slice()),
+        getCache: (done) => done(null, [cached])
+      }
+    );
+    try {
+      expect(snapshot).toHaveBeenCalledExactlyOnceWith([cached]);
+      complete(null, rows);
+      expect(removed).toHaveBeenCalledExactlyOnceWith(cached, 0);
+      if (rows.length) expect(added).toHaveBeenCalledExactlyOnceWith(rows[0], 0);
+      else expect(added).not.toHaveBeenCalled();
+      expect(publish).toHaveBeenCalledExactlyOnceWith(rows);
+      vi.advanceTimersByTime(100);
+      complete(null, rows);
+      expect(publish).toHaveBeenCalledExactlyOnceWith(rows);
+    } finally {
+      observer.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it('#observe should notify changes', () =>
     new Promise((resolve, reject) => {
       const restClient = new Client('http://www.example.com', {}, testOptions);

@@ -148,6 +148,45 @@ describe('Store', function () {
       });
     }));
 
+  it('isolates projected rows by collection and projection, including during cleanup', async () => {
+    vi.useFakeTimers();
+    let handle;
+    try {
+      const local = new LocalStore();
+      const remote = { collection: () => ({ find: () => ({ observe: () => ({ stop() {} }) }) }) };
+      const store = new Store(local, remote, { cacheQueries: true });
+      const first = store.collection('alfa');
+      const second = store.collection('bravo');
+      const name = { name: 1 };
+      const held = { held: 1 };
+      first._cacheQuery({}, 0, undefined, undefined, name, [{ _id: 'same', name: 'Alfa' }]);
+      first._cacheQuery({}, 0, undefined, undefined, held, [{ _id: 'same', held: true }]);
+      second._cacheQuery({}, 0, undefined, undefined, name, [{ _id: 'same', name: 'Bravo' }]);
+      const read = (collection, projection) =>
+        new Promise((resolve, reject) => {
+          collection._getCachedData({}, 0, undefined, undefined, projection, (err, rows) => (err ? reject(err) : resolve(rows)));
+        });
+      expect(await read(first, name)).toEqual([{ _id: 'same', name: 'Alfa', _insertedAt: Date.now() }]);
+      expect(await read(first, held)).toEqual([{ _id: 'same', held: true, _insertedAt: Date.now() }]);
+      expect(await read(second, name)).toEqual([{ _id: 'same', name: 'Bravo', _insertedAt: Date.now() }]);
+      const cached = await new Promise((resolve) => {
+        handle = first.find({}).project(name).observe({ init: resolve });
+      });
+      expect(cached).toEqual([expect.objectContaining({ _id: 'same', name: 'Alfa' })]);
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+      expect(await read(first, name)).toEqual([expect.objectContaining({ _id: 'same', name: 'Alfa' })]);
+      expect(await read(first, held)).toBeUndefined();
+      expect(await read(second, name)).toBeUndefined();
+      handle.stop();
+      handle = undefined;
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+      expect(await read(first, name)).toBeUndefined();
+    } finally {
+      handle?.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it('should cache projected data separate', () =>
     new Promise((resolve, reject) => {
       Cursor.prototype.project = function (project) {

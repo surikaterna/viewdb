@@ -72,44 +72,31 @@ class Client implements VdbClient {
 
   subscribe(payload: any, callback: any): { stop: () => void } {
     var self = this;
-    var cache: any[] = [];
+    let cache: any[] | undefined;
+    let pending = false;
+    let stopped = false;
     payload.find = payload.observe;
     function poll() {
+      if (pending || stopped) return;
+      pending = true;
       self.request(payload, function (err: Error | null, result: any) {
-        if (err) {
-          callback(err);
+        pending = false;
+        if (stopped) return;
+        if (err) return callback(err);
+        if (!cache && payload.events?.i) {
+          const snapshot = Array.isArray(result) ? result : _.toArray(result);
+          cache = snapshot.slice();
+          callback(null, { changes: [{ i: { r: snapshot } }] });
+          return;
         }
         var delta: any[] = [];
-        merge(
-          cache,
-          result,
-          _.defaults(
-            {
-              comparatorId: function (a: { id: string }, b: { id: string }) {
-                return a.id === b.id;
-              }
-            },
-            {
-              added: function (e: any, i: number) {
-                delta.push({ a: { e: e, i: i } });
-                cache.splice(i, 0, e);
-              },
-              removed: function (e: any, i: number) {
-                delta.push({ r: { e: e, i: i } });
-                cache.splice(i, 1);
-              },
-              changed: function (asis: any, tobe: any, index: number) {
-                delta.push({ c: { o: asis, n: tobe, i: index } });
-                cache[index] = tobe;
-              },
-              moved: function (e: any, oldIndex: number, newIndex: number) {
-                delta.push({ m: { e: e, o: oldIndex, n: newIndex } });
-                cache.splice(oldIndex, 1);
-                cache.splice(newIndex, 0, e);
-              }
-            }
-          )
-        );
+        cache = merge(cache ?? [], result, {
+          comparatorId: (a: any, b: any) => (a._id ?? a.id) === (b._id ?? b.id),
+          added: (e: any, i: number) => delta.push({ a: { e, i } }),
+          removed: (e: any, i: number) => delta.push({ r: { e, i } }),
+          changed: (o: any, n: any, i: number) => delta.push({ c: { o, n, i } }),
+          moved: (e: any, o: number, n: number) => delta.push({ m: { e, o, n } })
+        });
         callback(null, { changes: delta });
       });
     }
@@ -119,6 +106,7 @@ class Client implements VdbClient {
     poll();
     return {
       stop: function () {
+        stopped = true;
         clearInterval(pollId);
       }
     };

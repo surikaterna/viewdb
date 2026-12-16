@@ -31,7 +31,7 @@ class Cursor {
 
   observe(options: ObserveOptions): ObserveHandle {
     this._isObserving = true;
-    // Observer constructor returns { stop } object, not the Observer instance
+    // Observer constructor returns the subscription handle, not the Observer instance.
     return new Observer(this._query, this._options, this._collection, options) as any;
   }
 

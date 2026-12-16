@@ -20,6 +20,20 @@ class HybridCollection {
     this._projectedDocumentCollection = projectedDocumentCollection;
   }
 
+  private cacheKey(query: any, skip: number, limit: number, sort: any, project: any): string {
+    const hash = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort, project);
+    // Older projected metadata contains raw document IDs, not projected storage keys.
+    return _.isEmpty(project) ? hash : `projected:${hash}`;
+  }
+
+  private projectedKeyPrefix(project: Record<string, 0 | 1>): string {
+    return cacheUtils.generateQueryHash({}, this._name, undefined, undefined, undefined, project);
+  }
+
+  private projectedRowKey(prefix: string, id: unknown): string {
+    return `${prefix}:${JSON.stringify(id)}`;
+  }
+
   find(query: any, options?: any): HybridCursor {
     return new HybridCursor(
       query,
@@ -30,12 +44,17 @@ class HybridCollection {
         onCacheUpdateCallback: this._cacheQuery.bind(this),
         getCachedData: this._getCachedData.bind(this),
         createCacheRetention: (query: any, skip: number, limit: number, sort: any, project: any) => {
-          const key = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort, project);
-          const collection = _.isEmpty(project) ? this._local : this._projectedDocumentCollection;
+          const key = this.cacheKey(query, skip, limit, sort, project);
+          const prefix = _.isEmpty(project) ? undefined : this.projectedKeyPrefix(project);
+          const collection = prefix ? this._projectedDocumentCollection : this._local;
           const observer = {};
           return (rows?: any[]) => {
-            if (rows) this._options.activeCache.set(observer, { key, collection, rows });
-            else this._options.activeCache.delete(observer);
+            if (rows) {
+              const ids = rows.map((row) => (prefix ? this.projectedRowKey(prefix, row._id) : row._id));
+              this._options.activeCache.set(observer, { key, collection, ids });
+            } else {
+              this._options.activeCache.delete(observer);
+            }
           };
         }
       })
@@ -85,11 +104,16 @@ class HybridCollection {
       return;
     }
 
-    const queryHash = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort, project);
-    const collection = _.isEmpty(project) ? this._local : this._projectedDocumentCollection;
+    const queryHash = this.cacheKey(query, skip, limit, sort, project);
+    const prefix = project && !_.isEmpty(project) ? this.projectedKeyPrefix(project) : undefined;
+    const collection = prefix ? this._projectedDocumentCollection : this._local;
+    // Without an ID there is no stable identity to use for a projected row.
+    if (prefix && documents.some((document) => document._id == null)) return;
     const now = Date.now();
     // Observer deltas mutate the source array in place; each publication must own its snapshot.
-    const rows = documents.map((document) => ({ ...document, _insertedAt: now }));
+    const rows = prefix
+      ? documents.map((document) => ({ _id: this.projectedRowKey(prefix, document._id), _insertedAt: now, version: document.version, document }))
+      : documents.map((document) => ({ ...document, _insertedAt: now }));
     const resultSet = rows.map((row) => row._id);
     const active = this.cacheWrites.get(queryHash);
     const state = active ?? { next: undefined };
@@ -146,16 +170,18 @@ class HybridCollection {
       }
 
       collection.find({ _id: { $in: ids } }).toArray(function (cacheError: Error | null, cachedResults: any) {
-        if (cacheError) {
-          callback(cacheError, cachedResults);
-        }
+        if (cacheError) return callback(cacheError);
+        if (ids.length !== cachedResults.length) return callback(null);
+        if (!isProjected) return callback(null, cachedResults);
 
-        if (ids.length !== cachedResults.length) {
-          callback(null);
-          return;
-        }
-
-        callback(null, cachedResults);
+        const byId = new Map<string, any>(cachedResults.map((row: any) => [row._id, row]));
+        callback(
+          null,
+          ids.map((id: string) => {
+            const row = byId.get(id);
+            return { ...row.document, _insertedAt: row._insertedAt };
+          })
+        );
       });
     });
   }
@@ -173,7 +199,7 @@ class HybridCollection {
       return;
     }
 
-    var queryHash = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort, project);
+    var queryHash = this.cacheKey(query, skip, limit, sort, project);
     var minimumChangeDateTime = new Date();
     minimumChangeDateTime.setMinutes(minimumChangeDateTime.getMinutes() - this._options.cacheLifeTime);
     var minTimeEpoch = minimumChangeDateTime.getTime();

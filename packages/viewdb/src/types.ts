@@ -44,6 +44,8 @@ export interface ObserveOptions<T = VDocument> {
 export interface ObserveHandle {
   stop: () => void | Promise<void>;
   dispose?: () => void | Promise<void>;
+  /** Retry a failed initial read without restarting an in-flight observer. */
+  retryInitialization?: () => void;
 }
 
 /**
