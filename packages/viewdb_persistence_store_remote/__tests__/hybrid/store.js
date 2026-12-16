@@ -8,9 +8,10 @@ describe('Store', function () {
     const local = new LocalStore();
     const rows = local.collection('alfa');
     const originalSave = rows.save.bind(rows);
-    let completeSave;
+    const writes = [];
     vi.spyOn(rows, 'save').mockImplementation((docs, options, done) => {
-      completeSave = () => originalSave(docs, options, done);
+      originalSave(docs, options);
+      if (done) writes.push(() => done(null));
     });
     let observerOptions;
     const remote = {
@@ -32,11 +33,50 @@ describe('Store', function () {
       observerOptions.init([a, b]);
       observerOptions.removed(a, 0);
       observerOptions.removed(b, 0);
-      completeSave();
+      for (const complete of writes) complete();
       const result = await new Promise((resolve, reject) => {
         collection.find({}).toArray((err, docs) => (err ? reject(err) : resolve(docs)));
       });
       expect(result).toEqual([]);
+    } finally {
+      observer.stop();
+    }
+  });
+
+  it('preserves an unversioned edit submitted after two pending snapshots', async () => {
+    const local = new LocalStore();
+    const rows = local.collection('alfa');
+    const save = rows.save.bind(rows);
+    const writes = [];
+    vi.spyOn(rows, 'save').mockImplementation((docs, options, done) => {
+      writes.push(() => save(docs, options, done));
+    });
+    const collection = new Store(local, new LocalStore(), { cacheQueries: true }).collection('alfa');
+    const cache = (held) => collection._cacheQuery({}, 0, undefined, undefined, undefined, [{ _id: 'a', held }]);
+    cache(false);
+    cache(false);
+    collection.save({ _id: 'a', held: true });
+    for (const write of writes) write();
+    const result = await new Promise((resolve) => collection.find({}).toArray((_err, docs) => resolve(docs)));
+    expect(result).toEqual([expect.objectContaining({ _id: 'a', held: true })]);
+  });
+
+  it('does not initialize from a cache lookup for a superseded query', () => {
+    const local = new LocalStore();
+    const remote = new LocalStore();
+    const collection = new Store(local, remote, { cacheQueries: true }).collection('alfa');
+    const pending = new Map();
+    vi.spyOn(collection, '_getCachedData').mockImplementation((query, _skip, _limit, _sort, _project, done) => pending.set(query._id, done));
+    vi.spyOn(remote.collection('alfa'), 'find').mockReturnValue({ _query: {}, _refresh() {}, observe: () => ({ stop() {} }) });
+    const cursor = collection.find({ _id: 'a' });
+    const init = vi.fn();
+    const observer = cursor.observe({ init });
+    try {
+      cursor.updateQuery({ _id: 'b' });
+      pending.get('a')(null, [{ _id: 'a' }]);
+      expect(init).not.toHaveBeenCalled();
+      pending.get('b')(null, [{ _id: 'b' }]);
+      expect(init).toHaveBeenCalledExactlyOnceWith([{ _id: 'b' }]);
     } finally {
       observer.stop();
     }

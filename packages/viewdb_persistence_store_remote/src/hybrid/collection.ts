@@ -9,7 +9,7 @@ class HybridCollection {
   _options: any;
   _cacheCollection: any;
   _projectedDocumentCollection: any;
-  private cacheWrites = new Map<string, { next?: () => void }>();
+  private cacheWrites = new Map<string, { generation: number; writing: boolean; failed?: boolean; publish?: () => void }>();
 
   constructor(local: any, remote: any, name: string, options: any, cacheCollection?: any, projectedDocumentCollection?: any) {
     this._local = local;
@@ -115,37 +115,34 @@ class HybridCollection {
       ? documents.map((document) => ({ _id: this.projectedRowKey(prefix, document._id), _insertedAt: now, version: document.version, document }))
       : documents.map((document) => ({ ...document, _insertedAt: now }));
     const resultSet = rows.map((row) => row._id);
-    const active = this.cacheWrites.get(queryHash);
-    const state = active ?? { next: undefined };
-    const next = () => {
-      const pending = state.next;
-      if (pending) {
-        state.next = undefined;
-        pending();
-      } else {
-        this.cacheWrites.delete(queryHash);
-      }
-    };
-    const saveMetadata = (err: Error | null) => {
-      if (err || state.next) {
-        next();
+    const state = this.cacheWrites.get(queryHash) ?? { generation: 0, writing: false };
+    this.cacheWrites.set(queryHash, state);
+    const generation = ++state.generation;
+    state.publish = undefined;
+    state.failed = false;
+    const ready = (err: Error | null) => {
+      if (state.generation !== generation) return;
+      if (err) {
+        state.failed = true;
+        if (!state.writing) this.cacheWrites.delete(queryHash);
         return;
       }
-      this._cacheCollection.save({ _id: queryHash, createDateTime: now, resultSet }, { skipVersioning: true, skipTimestamp: true }, next);
+      const publish = () => {
+        state.writing = true;
+        this._cacheCollection.save({ _id: queryHash, createDateTime: now, resultSet }, { skipVersioning: true, skipTimestamp: true }, () => {
+          state.writing = false;
+          const pending = state.publish;
+          state.publish = undefined;
+          if (pending) pending();
+          else if (state.generation === generation || state.failed) this.cacheWrites.delete(queryHash);
+        });
+      };
+      if (state.writing) state.publish = publish;
+      else publish();
     };
-    const publish = () => {
-      if (rows.length) {
-        collection.save(rows, { skipVersioning: true, skipTimestamp: true, versionCheck: true, acceptSameVersion: true }, saveMetadata);
-      } else {
-        saveMetadata(null);
-      }
-    };
-    if (active) {
-      active.next = publish;
-    } else {
-      this.cacheWrites.set(queryHash, state);
-      publish();
-    }
+    // Submit row writes now, before the application can queue a later local edit.
+    if (rows.length) collection.save(rows, { skipVersioning: true, skipTimestamp: true, versionCheck: true, acceptSameVersion: true }, ready);
+    else ready(null);
   }
 
   _getCachedData(

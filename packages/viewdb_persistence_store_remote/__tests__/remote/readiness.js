@@ -178,12 +178,12 @@ it('retries one failed shared initial read for all waiting observers', async (t)
   subscribe(snapshots[1]);
   await barrier();
   expect(reads).toHaveBeenCalledTimes(1);
-  finishInitial(new Error('initial database read interrupted'));
   subscribe(snapshots[2]);
-  await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(2));
   subscribe(snapshots[3]);
   await barrier();
-  expect(reads).toHaveBeenCalledTimes(2);
+  expect(reads).toHaveBeenCalledTimes(1);
+  finishInitial(new Error('initial database read interrupted'));
+  await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(2));
   finishRetry();
   await vi.waitFor(() => {
     for (const snapshot of snapshots) expect(snapshot).toHaveBeenCalledExactlyOnceWith([{ _id: 'sailing', held: false }]);

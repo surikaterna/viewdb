@@ -172,8 +172,10 @@ class HybridCursor {
   }
 
   private releaseCacheRetention?: () => void;
+  private queryGeneration = 0;
 
   updateQuery(query: any): void {
+    this.queryGeneration++;
     this.releaseCacheRetention?.();
     this._local._query.query = query;
     this._remote._query.query = query;
@@ -188,7 +190,11 @@ class HybridCursor {
   }
 
   _getObserverData(callback: any): void {
-    this._getCachedData(this._query, this._skip, this._limit, this._sort, this._project, callback);
+    const generation = this.queryGeneration;
+    this._getCachedData(this._query, this._skip, this._limit, this._sort, this._project, (err: Error | null, rows: any[]) => {
+      if (generation !== this.queryGeneration) this._getObserverData(callback);
+      else callback(err, rows);
+    });
   }
 
   _count(options: any, callback: any): void {

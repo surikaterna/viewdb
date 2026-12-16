@@ -12,6 +12,7 @@ class Observer {
   _refreshPending: boolean;
   private initialized = false;
   private initialReads = 0;
+  private retryRequested = false;
 
   constructor(query: QueryObject, queryOptions: QueryObject, collection: CollectionLike, options: ObserveOptions) {
     this._query = query;
@@ -52,7 +53,9 @@ class Observer {
         collection.removeListener('change', listener);
       },
       retryInitialization: () => {
-        if (self._cache !== null && !self.initialized && self.initialReads === 0) self.refresh();
+        if (self._cache === null || self.initialized) return;
+        if (self.initialReads === 0) self.refresh();
+        else self.retryRequested = true;
       }
     } as any;
   }
@@ -93,7 +96,17 @@ class Observer {
     if (initializing) this.initialReads++;
     this._collection._getDocuments(this._query, function (err: Error | null, result?: VDocument[]) {
       if (initializing) self.initialReads--;
-      if (err || self._cache === null) return;
+      if (self._cache === null) return;
+      if (err) {
+        if (!self.initialized && self.initialReads === 0 && self.retryRequested) {
+          self.retryRequested = false;
+          queueMicrotask(() => {
+            if (self._cache !== null && !self.initialized && self.initialReads === 0) self.refresh();
+          });
+        }
+        return;
+      }
+      self.retryRequested = false;
       const initial = !self.initialized;
       self.initialized = true;
       if (initial && self._options.init) {
