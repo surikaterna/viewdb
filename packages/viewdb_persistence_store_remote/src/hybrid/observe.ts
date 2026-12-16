@@ -97,7 +97,7 @@ class HybridObserver {
 
     var remoteOptions = buildOptions(this._remoteCache, _refresh, this._removed, true);
     if (!this._getCache) {
-      this._localHandle = this._localCursor.observe(buildOptions(this._localCache, _refresh, this._removed, false));
+      if (this._localCursor) this._localHandle = this._localCursor.observe(buildOptions(this._localCache, _refresh, this._removed, false));
       this._remoteHandle = this._remoteCursor.observe(remoteOptions);
     } else {
       this._getCache(function (err: Error | null, data: any) {

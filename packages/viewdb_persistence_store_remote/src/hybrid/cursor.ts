@@ -288,6 +288,9 @@ class HybridCursor {
     }
 
     var modifiedOptions = options;
+    if (this._remote instanceof RemoteCursor && this._remote._collection._client.waitsForReadiness) {
+      return new Observe(undefined, this._remote, this._options, options);
+    }
     if (this._options.cacheQueries) {
       modifiedOptions = Object.assign({}, options, { cacheCallback: this._onObserverCacheUpdate.bind(this), getCache: this._getObserverData.bind(this) });
     }
