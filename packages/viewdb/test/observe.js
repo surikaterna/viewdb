@@ -11,7 +11,7 @@ describe('Observe', () => {
     const changed = vi.fn();
     const handle = new ViewDb.Observer({ query: {} }, {}, collection, { init, changed });
     callbacks.shift()(new Error('initial read interrupted'));
-    await new Promise(queueMicrotask);
+    await new Promise((resolve) => setTimeout(resolve, 0));
     const original = { _id: 'a', held: false };
     callbacks.shift()(null, [original]);
     expect(init).toHaveBeenCalledExactlyOnceWith([original]);
@@ -25,6 +25,30 @@ describe('Observe', () => {
     handle.stop();
     callbacks.shift()(null, [original]);
     expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels the scheduled initial retry when the observer stops', () => {
+    vi.useFakeTimers();
+    const { EventEmitter } = require('node:events');
+    const collection = new EventEmitter();
+    const rows = [{ _id: 'a' }];
+    collection._getDocuments = vi.fn((_query, done) => done(null, rows)).mockImplementationOnce((_query, done) => done(new Error('initial read interrupted')));
+    const stoppedInit = vi.fn();
+    const activeInit = vi.fn();
+    const observe = (init) => new ViewDb.Observer({ query: {} }, {}, collection, { init });
+    const handle = observe(stoppedInit);
+    try {
+      handle.stop();
+      const active = observe(activeInit);
+      vi.runOnlyPendingTimers();
+      expect(collection._getDocuments).toHaveBeenCalledTimes(2);
+      expect(stoppedInit).not.toHaveBeenCalled();
+      expect(activeInit).toHaveBeenCalledExactlyOnceWith(rows);
+      active.stop();
+    } finally {
+      handle.stop();
+      vi.useRealTimers();
+    }
   });
 
   it('#observe with insert', () =>

@@ -126,23 +126,16 @@ describe('Observe-Update Remote', function () {
     viewdb._getObserverStats().totalConsumerCount.should.equal(1);
   });
 
-  it.each([[[]], [[{ _id: 'present', held: true }]]])('reads the joining snapshot only after the shared baseline %j', async (baseline) => {
+  it('initializes a joining observer from the same ordered stream during a burst of changes', () => {
     const socket = createSocket();
     const joiningSocket = createSocket();
-    let initializeShared;
-    const abandonedSocket = createSocket();
-    let snapshot = [{ _id: 'present', held: false }];
-    let finishSnapshot;
+    let stream;
     const viewdb = {
       collection: () => ({
         find: () => ({
-          observe: ({ init }) => {
-            initializeShared = init;
+          observe: (options) => {
+            stream = options;
             return { stop() {} };
-          },
-          toArray: (done) => {
-            const captured = snapshot;
-            finishSnapshot = () => done(null, captured);
           },
           close: (done) => done(null)
         })
@@ -151,84 +144,53 @@ describe('Observe-Update Remote', function () {
     new ViewDbSocketServer(viewdb, socket);
     new ViewDbSocketServer(viewdb, joiningSocket);
     socket.trigger('/vdb/request', observeRequest(1, 'active', {}));
+    const a = { _id: 'a', held: false };
+    const b = { _id: 'b' };
+    const c = { _id: 'c' };
+    const held = { ...a, held: true };
+    stream.init([a, b]);
+    stream.added(c, 1);
+    stream.moved(b, 2, 0);
+    stream.changed(a, held, 1);
+    stream.removed(c, 2);
     joiningSocket.trigger('/vdb/request', observeRequest(2, 'joining', {}));
-    new ViewDbSocketServer(viewdb, abandonedSocket);
-    abandonedSocket.trigger('/vdb/request', observeRequest(3, 'abandoned', {}));
-    abandonedSocket.trigger('/vdb/request', { i: 4, p: { 'observe.stop': { h: 'abandoned' } } });
-    expect(finishSnapshot).toBeUndefined();
-    const rows = [{ _id: 'present', held: true }];
-    snapshot = rows;
-    initializeShared(baseline); // The oplog observer also reports read failure as empty.
-    await new Promise(queueMicrotask);
-    finishSnapshot();
-    expect(abandonedSocket.emittedResponses).toEqual([{ i: 3, p: { handle: 'abandoned' } }]);
+    stream.changed(held, a, 1);
     expect(joiningSocket.emittedResponses).toEqual([
       { i: 2, p: { handle: 'joining' } },
-      { i: 2, p: { changes: [{ i: { r: rows } }] } }
+      { i: 2, p: { changes: [{ i: { r: [b, held] } }] } },
+      { i: 2, p: { changes: [{ c: { o: held, n: a, i: 1 } }] } }
     ]);
   });
 
-  it('refreshes a joining snapshot if a live delta arrives while its read is pending', async () => {
+  it('recovers all waiting consumers without a database change after repeated initial read failures', async () => {
     const viewdb = new ViewDb();
     const collection = viewdb.collection('dollhouse');
-    const original = { _id: 'same', held: false };
-    const updated = { ...original, held: true };
-    collection.insert(original);
+    const row = { _id: 'same', held: true };
+    collection.insert(row);
+    const interrupt = (_query, done) => done(new Error('database unavailable'));
+    vi.spyOn(collection, '_getDocuments').mockImplementationOnce(interrupt).mockImplementationOnce(interrupt);
     const socket = createSocket();
     const joiningSocket = createSocket();
-    new ViewDbSocketServer(viewdb, socket);
-    new ViewDbSocketServer(viewdb, joiningSocket);
-    socket.trigger('/vdb/request', observeRequest(1, 'active', {}));
-    const flush = () => new Promise((resolve) => process.nextTick(resolve));
-    await flush();
+    const abandonedSocket = createSocket();
+    for (const peer of [socket, joiningSocket, abandonedSocket]) new ViewDbSocketServer(viewdb, peer);
     vi.useFakeTimers();
-    let finish;
-    vi.spyOn(collection, '_getDocuments').mockImplementationOnce((_query, done) => {
-      finish = () => done(null, [original]);
-    });
     try {
+      socket.trigger('/vdb/request', observeRequest(1, 'active', {}));
+      await vi.advanceTimersByTimeAsync(0);
       joiningSocket.trigger('/vdb/request', observeRequest(2, 'joining', {}));
-      collection.save(updated);
-      await flush();
-      finish();
+      abandonedSocket.trigger('/vdb/request', observeRequest(3, 'abandoned', {}));
+      abandonedSocket.trigger('disconnect');
+      expect(socket.emittedResponses).toEqual([{ i: 1, p: { handle: 'active' } }]);
       expect(joiningSocket.emittedResponses).toEqual([{ i: 2, p: { handle: 'joining' } }]);
       await vi.advanceTimersByTimeAsync(100);
-      await flush();
-      expect(joiningSocket.emittedResponses).toEqual([
-        { i: 2, p: { handle: 'joining' } },
-        { i: 2, p: { changes: [{ i: { r: [updated] } }] } }
-      ]);
+      await new Promise((resolve) => process.nextTick(resolve));
+      const snapshot = { changes: [{ i: { r: [row] } }] };
+      expect(socket.emittedResponses.at(-1)).toEqual({ i: 1, p: snapshot });
+      expect(joiningSocket.emittedResponses.at(-1)).toEqual({ i: 2, p: snapshot });
+      expect(abandonedSocket.emittedResponses).toEqual([{ i: 3, p: { handle: 'abandoned' } }]);
     } finally {
+      socket.trigger('disconnect');
       joiningSocket.trigger('disconnect');
-      socket.trigger('disconnect');
-      vi.useRealTimers();
-    }
-  });
-
-  it.each(['stop', 'disconnect'])('cancels retries for a failed shared snapshot on %s', async (end) => {
-    const viewdb = new ViewDb();
-    const collection = viewdb.collection('dollhouse');
-    const socket = createSocket();
-    const joiningSocket = createSocket();
-    const requestEvent = '/vdb/request';
-    new ViewDbSocketServer(viewdb, socket);
-    new ViewDbSocketServer(viewdb, joiningSocket);
-    const query = { _id: 'same' };
-    socket.trigger(requestEvent, observeRequest(1, 'active', query));
-    await new Promise((resolve) => process.nextTick(resolve));
-    vi.useFakeTimers();
-    const read = vi.spyOn(collection, '_getDocuments').mockImplementation((_query, done) => done(new Error('snapshot read interrupted')));
-    try {
-      joiningSocket.trigger(requestEvent, observeRequest(2, 'joining', query));
-      expect(read).toHaveBeenCalledTimes(1);
-      if (end === 'disconnect') joiningSocket.trigger('disconnect');
-      else joiningSocket.trigger(requestEvent, { i: 3, p: { 'observe.stop': { h: 'joining' } } });
-      vi.runOnlyPendingTimers();
-      expect(read).toHaveBeenCalledTimes(1);
-      expect(viewdb._getObserverStats().totalConsumerCount).toBe(1);
-      expect(joiningSocket.emittedResponses).toEqual([{ i: 2, p: { handle: 'joining' } }]);
-    } finally {
-      socket.trigger('disconnect');
       vi.useRealTimers();
     }
   });

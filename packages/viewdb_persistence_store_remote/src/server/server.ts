@@ -17,16 +17,12 @@ interface ConsumerCallbacks {
   request: any;
   socket: VdbSocket;
   events: { i?: boolean; a?: boolean; r?: boolean; c?: boolean; m?: boolean };
-  ready: boolean;
-  snapshotRetry?: ReturnType<typeof setTimeout>;
-  startSnapshot?: () => void;
 }
 
 interface SharedObserver {
   handle: { stop: () => void; getStats?: () => { evalCount: number; matchCount: number; rawChangedCount: number; emittedChangedCount: number } } | null;
   consumers: Map<string, ConsumerCallbacks>;
-  initialized: boolean;
-  revision: number;
+  rows: any[] | null;
 }
 
 interface ObserveRegistration {
@@ -114,7 +110,6 @@ function getObserverStats(viewdb: any): ObserverStats {
 function removeConsumer(registry: Map<string, SharedObserver>, key: string, consumerId: string): void {
   var shared = registry.get(key);
   if (!shared) return;
-  clearTimeout(shared.consumers.get(consumerId)?.snapshotRetry);
   shared.consumers.delete(consumerId);
   if (shared.consumers.size === 0) {
     if (shared.handle) {
@@ -253,14 +248,13 @@ class ViewDbSocketServer {
           var consumerId = _socketId + ':' + observeId;
           var events = request.p.events || { i: true, a: true, r: true, c: true, m: true };
 
-          var consumer: ConsumerCallbacks = {
-            request: request,
-            socket: socket,
-            events: events,
-            ready: false
-          };
-
-          const createCursor = () => {
+          const consumer: ConsumerCallbacks = { request, socket, events };
+          const shared = registry.get(key);
+          if (shared) {
+            shared.consumers.set(consumerId, consumer);
+          } else {
+            const newShared: SharedObserver = { handle: null, consumers: new Map([[consumerId, consumer]]), rows: null };
+            registry.set(key, newShared);
             const cursor = viewdb.collection(request.p.collection).find(decoratedQuery);
             if (readPreference && cursor.setReadPreference) {
               cursor.setReadPreference(readPreference);
@@ -277,69 +271,34 @@ class ViewDbSocketServer {
             if (request.p.project && cursor.project) {
               cursor.project(request.p.project);
             }
-            return cursor;
-          };
 
-          const shared = registry.get(key);
-          if (shared) {
-            shared.consumers.set(consumerId, consumer);
-            consumer.ready = !events.i;
-          } else {
-            const newShared: SharedObserver = {
-              handle: null,
-              consumers: new Map([[consumerId, consumer]]),
-              initialized: false,
-              revision: 0
+            const broadcast = (event: keyof ConsumerCallbacks['events'], delta: any) => {
+              newShared.consumers.forEach((entry) => {
+                if (entry.events[event]) sendChange(entry.socket, delta, entry.request);
+              });
             };
-            registry.set(key, newShared);
-            const cursor = createCursor();
-            var observeOptions: any = {
-              init: function (result: any) {
-                newShared.initialized = true;
-                if (newShared.consumers.get(consumerId) === consumer && !consumer.ready) {
-                  consumer.ready = true;
-                  if (events.i) sendChange(socket, { i: { r: result } }, request);
-                }
-                // Read after initialization has returned (the backing store may still be attaching its listener).
-                queueMicrotask(() => {
-                  newShared.consumers.forEach((entry) => {
-                    const start = entry.startSnapshot;
-                    entry.startSnapshot = undefined;
-                    start?.();
-                  });
-                });
+            const observeOptions = {
+              init(result: any[]) {
+                // Keep the same ordered baseline used by the live deltas, not an independent database read.
+                newShared.rows = result.slice();
+                broadcast('i', { i: { r: result } });
               },
-              added: function (e: any, index: number) {
-                newShared.revision++;
-                newShared.consumers.forEach(function (entry) {
-                  if (entry.ready && entry.events.a) {
-                    sendChange(entry.socket, { a: { e: e, i: index } }, entry.request);
-                  }
-                });
+              added(e: any, i: number) {
+                newShared.rows!.splice(i, 0, e);
+                broadcast('a', { a: { e, i } });
               },
-              removed: function (e: any, index: number) {
-                newShared.revision++;
-                newShared.consumers.forEach(function (entry) {
-                  if (entry.ready && entry.events.r) {
-                    sendChange(entry.socket, { r: { e: e, i: index } }, entry.request);
-                  }
-                });
+              removed(e: any, i: number) {
+                newShared.rows!.splice(i, 1);
+                broadcast('r', { r: { e, i } });
               },
-              changed: function (asis: any, tobe: any, index: number) {
-                newShared.revision++;
-                newShared.consumers.forEach(function (entry) {
-                  if (entry.ready && entry.events.c) {
-                    sendChange(entry.socket, { c: { o: asis, n: tobe, i: index } }, entry.request);
-                  }
-                });
+              changed(o: any, n: any, i: number) {
+                newShared.rows![i] = n;
+                broadcast('c', { c: { o, n, i } });
               },
-              moved: function (e: any, oldIndex: number, newIndex: number) {
-                newShared.revision++;
-                newShared.consumers.forEach(function (entry) {
-                  if (entry.ready && entry.events.m) {
-                    sendChange(entry.socket, { m: { e: e, o: oldIndex, n: newIndex } }, entry.request);
-                  }
-                });
+              moved(e: any, o: number, n: number) {
+                newShared.rows!.splice(o, 1);
+                newShared.rows!.splice(n, 0, e);
+                broadcast('m', { m: { e, o, n } });
               },
               oplog: true,
               batchMs: _batchMs
@@ -368,27 +327,7 @@ class ViewDbSocketServer {
               handle: observeId
             }
           });
-          if (shared && events.i) {
-            const needsSnapshot = () => !consumer.ready && shared.consumers.get(consumerId) === consumer;
-            const readSnapshot = (retryDelay: number) => {
-              if (!needsSnapshot()) return;
-              const cursor = createCursor();
-              const revision = shared.revision;
-              cursor.toArray((err: Error | null, result: any) => {
-                cursor.close(() => {});
-                if (!needsSnapshot()) return;
-                if (err || shared.revision !== revision) {
-                  // A delta during the read may not be reflected in the snapshot. Read again before enabling delivery.
-                  consumer.snapshotRetry = setTimeout(() => readSnapshot(Math.min(retryDelay * 2, 5000)), retryDelay);
-                  return;
-                }
-                consumer.ready = true;
-                sendChange(socket, { i: { r: result } }, request);
-              });
-            };
-            if (shared.initialized) readSnapshot(100);
-            else consumer.startSnapshot = () => readSnapshot(100);
-          }
+          if (events.i && shared?.rows) sendChange(socket, { i: { r: shared.rows.slice() } }, request);
         });
       } else if (request.p['observe.stop']) {
         var handle = request.p['observe.stop'].h;

@@ -11,6 +11,9 @@ class Observer {
   _cache: VDocument[] | null;
   _refreshPending: boolean;
   private initialized = false;
+  private initialReads = 0;
+  private initialRetry?: ReturnType<typeof setTimeout>;
+  private retryDelay = 0;
 
   constructor(query: QueryObject, queryOptions: QueryObject, collection: CollectionLike, options: ObserveOptions) {
     this._query = query;
@@ -48,6 +51,7 @@ class Observer {
     return {
       stop: function () {
         self._cache = null;
+        clearTimeout(self.initialRetry);
         collection.removeListener('change', listener);
       }
     } as any;
@@ -83,15 +87,21 @@ class Observer {
     return true;
   }
 
-  refresh(retry = !this.initialized): void {
+  refresh(): void {
+    if (this._cache === null || this.initialRetry !== undefined) return;
+    const initializing = !this.initialized;
+    if (initializing) this.initialReads++;
     const self = this;
     this._collection._getDocuments(this._query, function (err: Error | null, result?: VDocument[]) {
+      if (initializing) self.initialReads--;
       if (self._cache === null) return;
       if (err) {
-        if (retry && !self.initialized) {
-          queueMicrotask(() => {
-            if (self._cache !== null && !self.initialized) self.refresh(false);
-          });
+        if (!self.initialized && self.initialReads === 0) {
+          self.initialRetry = setTimeout(() => {
+            self.initialRetry = undefined;
+            self.refresh();
+          }, self.retryDelay);
+          self.retryDelay = Math.min(self.retryDelay * 2 || 100, 5000);
         }
         return;
       }

@@ -1,6 +1,6 @@
 import _ = require('lodash');
 import Kuery = require('kuery');
-import { projectDocument } from './utils';
+import { EventEmitter } from 'node:events';
 import { LoggerFactory } from 'slf';
 import type { ObserveOptions } from 'viewdb/dist/types';
 
@@ -28,15 +28,51 @@ class Observer {
   _rawChangedCount: number = 0;
   _emittedChangedCount: number = 0;
   _disposed: boolean = false;
+  private initialRetry?: ReturnType<typeof setTimeout>;
+  private retryDelay = 0;
 
   constructor(query: any, queryOptions: any, collection: any, options: any, oplogListener?: any) {
     var self = this;
     self._queryOptions = queryOptions;
 
-    if (!oplogListener) {
-      return new LegacyObserver(query, queryOptions, collection, options) as any;
-    }
+    queryOptions.query = query.query;
+    if (!oplogListener) return new LegacyObserver(queryOptions, queryOptions, collection, options) as any;
     var namespace = collection._collection.s.namespace;
+    // For shaped queries the oplog invalidates the result; MongoDB still owns the projection and ordering.
+    if (!_.isEmpty(queryOptions.project) || !_.isEmpty(queryOptions.sort) || queryOptions.skip || queryOptions.limit) {
+      let reading = false;
+      let dirty = false;
+      const filter = new Kuery(query.query);
+      let ids = new Set<unknown>();
+      const source = Object.assign(new EventEmitter(), {
+        _getDocuments: (queryObject: any, done: (err: Error | null, rows?: any[]) => void) => {
+          reading = true;
+          collection._getDocuments(queryObject, (err: Error | null, rows?: any[]) => {
+            reading = false;
+            if (!err && queryOptions.project?._id !== 0) ids = new Set(rows!.map((row) => row._id));
+            const refresh = dirty;
+            dirty = false;
+            done(err, rows);
+            if (refresh) source.emit('change');
+          });
+        }
+      });
+      const listener = oplogListener.listen(
+        namespace,
+        ({ op, o }: { op: string; o: any }) => {
+          if (reading) dirty = true;
+          else if (queryOptions.project?._id === 0 || ids.has(o._id) || (op !== 'd' && filter.test(o))) source.emit('change');
+        },
+        source
+      );
+      const observer = new LegacyObserver(queryOptions, queryOptions, source, { ...options, enableBatching: true });
+      const dispose = () => {
+        listener.dispose();
+        observer.stop();
+        return Promise.resolve();
+      };
+      return { stop: dispose, dispose } as any;
+    }
     this._query = query;
     this._options = options;
     this._collection = collection;
@@ -60,6 +96,7 @@ class Observer {
     var dispose = function () {
       if (self._disposed) return Promise.resolve();
       self._disposed = true;
+      clearTimeout(self.initialRetry);
       if (self._flushTimer) {
         clearTimeout(self._flushTimer);
         self._flushTimer = null;
@@ -85,16 +122,19 @@ class Observer {
     var newQuery = _.merge(this._query, self._queryOptions);
     this._collection._getDocuments(newQuery, function (err: Error | null, result?: any[]) {
       if (self._disposed) return;
-      if (self._options.init) {
-        self._options.init(result || []);
-      } else {
-        merge(null, result, _.defaults({ comparatorId: comparator }, self._options));
+      if (err) {
+        self.initialRetry = setTimeout(() => self.loadInitial(cb), self.retryDelay);
+        self.retryDelay = Math.min(self.retryDelay * 2 || 100, 5000);
+        return;
       }
-      self._cache = _.map(result, '_id');
+      const rows = result!;
+      self._cache = _.map(rows, '_id');
       self._cacheIndex = new Map();
       for (var i = 0; i < self._cache.length; i++) {
         self._cacheIndex.set(self._cache[i], i);
       }
+      if (self._options.init) self._options.init(rows);
+      else merge(null, rows, _.defaults({ comparatorId: comparator }, self._options));
       cb();
     });
   }
@@ -146,15 +186,8 @@ class Observer {
       } else {
         var length = this._cache!.push(doc.o._id);
         this._cacheIndex!.set(doc.o._id, length - 1);
-        var document = doc.o;
-        var project = this._queryOptions.project;
-
-        if (project) {
-          document = projectDocument(document, project);
-        }
-
         if (this._options.added) {
-          this._options.added(document, length - 1);
+          this._options.added(doc.o, length - 1);
         }
       }
     }
