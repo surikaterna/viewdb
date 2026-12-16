@@ -72,7 +72,6 @@ class HybridObserver {
   _reconciledCache: any[];
   _localHandle: { stop: () => void } | null;
   _remoteHandle: { stop: () => void } | null;
-  _cacheUpdaterInterval: ReturnType<typeof setInterval> | null;
 
   constructor(localCursor: any, remoteCursor: any, collectionOptions: any, options: any) {
     var self = this;
@@ -86,7 +85,6 @@ class HybridObserver {
     this._getCache = options.getCache;
     this._localHandle = null;
     this._remoteHandle = null;
-    this._cacheUpdaterInterval = null;
 
     this._localCache = [];
     this._remoteCache = [];
@@ -96,7 +94,19 @@ class HybridObserver {
     // make sure refresh is only called once every x ms
     var _refresh = _.throttle(this.refresh.bind(this), collectionOptions.throttleObserveRefresh);
 
-    var remoteOptions = buildOptions(this._remoteCache, _refresh, this._removed, true);
+    const retain = options.retainCache;
+    var remoteOptions = buildOptions(
+      this._remoteCache,
+      () => {
+        if (this._getCache) {
+          this._cacheCallback(this._remoteCache);
+          retain?.(this._remoteCache);
+        }
+        _refresh();
+      },
+      this._removed,
+      true
+    );
     if (!this._getCache) {
       this._localHandle = this._localCursor.observe(buildOptions(this._localCache, _refresh, this._removed, false));
       this._remoteHandle = this._remoteCursor.observe(remoteOptions);
@@ -105,17 +115,11 @@ class HybridObserver {
         if (stopped) return;
         if (data) {
           pushArray(self._remoteCache, data);
+          retain?.(self._remoteCache);
           self.refresh();
         }
         if (!stopped) self._remoteHandle = self._remoteCursor.observe(remoteOptions);
       });
-
-      var cacheUpdater = function () {
-        self._cacheCallback(self._remoteCache);
-      };
-
-      // While the observer is running, keep the cached data alive
-      this._cacheUpdaterInterval = setInterval(cacheUpdater, 1000 * 60 * Math.max(collectionOptions.cacheLifeTime / 2, 1));
     }
 
     return {
@@ -125,7 +129,7 @@ class HybridObserver {
         _refresh.cancel();
         self._localHandle && self._localHandle.stop();
         self._remoteHandle && self._remoteHandle.stop();
-        clearInterval(self._cacheUpdaterInterval!);
+        retain?.();
       }
     } as any;
   }
@@ -158,10 +162,6 @@ class HybridObserver {
           self._options
         )
       );
-    }
-
-    if (this._cacheCallback && this._getCache) {
-      this._cacheCallback(remoteCache);
     }
   }
 }

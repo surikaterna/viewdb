@@ -4,6 +4,30 @@ var should = require('should');
 var Cursor = require('viewdb').Cursor;
 
 describe('Store', function () {
+  it('retains an observed cached query without overwriting offline edits', async () => {
+    vi.useFakeTimers();
+    try {
+      const local = new LocalStore();
+      const remote = { collection: () => ({ find: () => ({ observe: () => ({ stop() {} }) }) }) };
+      const store = new Store(local, remote, { cacheQueries: true, cacheLifeTime: 2 });
+      const collection = store.collection('alfa');
+      collection._cacheQuery({}, 0, undefined, undefined, undefined, [{ _id: 'a', held: false }]);
+      const readCache = () => new Promise((resolve) => collection._getCachedData({}, 0, undefined, undefined, undefined, (_err, rows) => resolve(rows)));
+      let observer;
+      await new Promise((resolve) => {
+        observer = collection.find({}).observe({ init: resolve });
+      });
+      const [cached] = await readCache();
+      collection.save({ ...cached, held: true });
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+      expect(await readCache()).toEqual([expect.objectContaining({ _id: 'a', held: true })]);
+      observer.stop();
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+      expect(await readCache()).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('should cache', () =>
     new Promise((resolve, reject) => {
       var localStore = new LocalStore();

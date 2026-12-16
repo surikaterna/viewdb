@@ -289,7 +289,11 @@ class HybridCursor {
 
     var modifiedOptions = options;
     if (this._options.cacheQueries) {
-      modifiedOptions = Object.assign({}, options, { cacheCallback: this._onObserverCacheUpdate.bind(this), getCache: this._getObserverData.bind(this) });
+      modifiedOptions = Object.assign({}, options, {
+        cacheCallback: this._onObserverCacheUpdate.bind(this),
+        getCache: this._getObserverData.bind(this),
+        retainCache: this._options.createCacheRetention(this._query, this._skip, this._limit, this._sort, this._project)
+      });
     }
 
     return new Observe(this._local, this._remote, this._options, modifiedOptions);

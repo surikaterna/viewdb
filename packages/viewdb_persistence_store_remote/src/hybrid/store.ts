@@ -33,6 +33,7 @@ class HybridStore {
   _remote: any;
   _options: HybridStoreOptions;
   _collections: Record<string, any>;
+  private activeCache = new Map<object, { key: string; collection: any; rows: { _id: string }[] }>();
 
   constructor(local: any, remote: any, options?: Partial<HybridStoreOptions>) {
     this._local = local;
@@ -75,7 +76,7 @@ class HybridStore {
           local,
           remote,
           name,
-          this._options,
+          { ...this._options, activeCache: this.activeCache },
           this._collections[this._options.cacheCollectionName],
           this._collections[this._options.projectedDocumentsCollection]
         );
@@ -95,21 +96,34 @@ class HybridStore {
     minimumChangeDateTime.setMinutes(minimumChangeDateTime.getMinutes() - this._options.cacheLifeTime);
     var maxTimeEpoch = minimumChangeDateTime.getTime();
 
-    // Clean cached query first to prevent query not pointing at anything
-    this._cleanCollection(this._collections[this._options.cacheCollectionName], maxTimeEpoch, 'createDateTime');
+    const activeQueries = new Set<string>();
+    const activeDocuments = new Map<any, Set<string>>();
+    this.activeCache.forEach(({ key, collection, rows }) => {
+      activeQueries.add(key);
+      let ids = activeDocuments.get(collection);
+      if (!ids) {
+        ids = new Set();
+        activeDocuments.set(collection, ids);
+      }
+      for (const row of rows) ids.add(row._id);
+    });
+
+    this._cleanCollection(this._collections[this._options.cacheCollectionName], maxTimeEpoch, activeQueries, 'createDateTime');
 
     _.forEach(this._collections, function (collection: any, collectionName: string) {
       if (collectionName === self._options.cacheCollectionName) {
         return;
       }
 
-      self._cleanCollection(collection._local || collection, maxTimeEpoch);
+      const local = collection._local || collection;
+      self._cleanCollection(local, maxTimeEpoch, activeDocuments.get(local));
     });
   }
 
-  _cleanCollection(collection: any, maxEpoch: number, propertyName?: string): void {
-    var comparisonPropertyName = propertyName || '_insertedAt';
-    collection.remove({ [comparisonPropertyName]: { $lt: maxEpoch } }, null, function () {});
+  _cleanCollection(collection: any, maxEpoch: number, retained?: Set<string>, propertyName = '_insertedAt'): void {
+    const filter: Record<string, any> = { [propertyName]: { $lt: maxEpoch } };
+    if (retained?.size) filter._id = { $nin: Array.from(retained) };
+    collection.remove(filter, null, function () {});
   }
 }
 

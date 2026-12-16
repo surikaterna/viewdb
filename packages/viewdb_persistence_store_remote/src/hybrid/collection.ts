@@ -25,7 +25,19 @@ class HybridCollection {
       this._local.find(query, options),
       this._remote.find(query, options),
       options,
-      Object.assign({}, this._options, { onCacheUpdateCallback: this._cacheQuery.bind(this), getCachedData: this._getCachedData.bind(this) })
+      Object.assign({}, this._options, {
+        onCacheUpdateCallback: this._cacheQuery.bind(this),
+        getCachedData: this._getCachedData.bind(this),
+        createCacheRetention: (query: any, skip: number, limit: number, sort: any, project: any) => {
+          const key = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort, project);
+          const collection = _.isEmpty(project) ? this._local : this._projectedDocumentCollection;
+          const observer = {};
+          return (rows?: any[]) => {
+            if (rows) this._options.activeCache.set(observer, { key, collection, rows });
+            else this._options.activeCache.delete(observer);
+          };
+        }
+      })
     );
   }
 
@@ -101,7 +113,7 @@ class HybridCollection {
     callback: any
   ): void {
     var self = this;
-    this._getCachedIds(query, skip, limit, sort, function (ids: any) {
+    this._getCachedIds(query, skip, limit, sort, project, function (ids: any) {
       if (!ids) {
         callback(undefined);
         return;
@@ -128,7 +140,14 @@ class HybridCollection {
     });
   }
 
-  _getCachedIds(query: any, skip: number, limit: number, sort: Record<string, 1 | -1> | undefined, callback: any): void {
+  _getCachedIds(
+    query: any,
+    skip: number,
+    limit: number,
+    sort: Record<string, 1 | -1> | undefined,
+    project: Record<string, 0 | 1> | undefined,
+    callback: any
+  ): void {
     if (!this._cacheCollection || !this._options.cacheLifeTime) {
       callback(undefined);
       return;
@@ -139,7 +158,11 @@ class HybridCollection {
     minimumChangeDateTime.setMinutes(minimumChangeDateTime.getMinutes() - this._options.cacheLifeTime);
     var minTimeEpoch = minimumChangeDateTime.getTime();
 
-    this._cacheCollection.find({ _id: queryHash, createDateTime: { $gt: minTimeEpoch } }).toArray(function (err: Error | null, result: any) {
+    const filter: Record<string, any> = { _id: queryHash, createDateTime: { $gt: minTimeEpoch } };
+    this._options.activeCache.forEach((entry: { key: string }) => {
+      if (entry.key === queryHash) delete filter.createDateTime;
+    });
+    this._cacheCollection.find(filter).toArray(function (err: Error | null, result: any) {
       var hasResult = result && result[0];
 
       if (!hasResult) {
