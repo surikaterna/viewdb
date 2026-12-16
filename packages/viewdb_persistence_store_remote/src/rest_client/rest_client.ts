@@ -78,6 +78,7 @@ class Client implements VdbClient {
       self.request(payload, function (err: Error | null, result: any) {
         if (err) {
           callback(err);
+          return;
         }
         var delta: any[] = [];
         merge(

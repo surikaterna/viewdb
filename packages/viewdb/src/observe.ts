@@ -10,6 +10,8 @@ class Observer {
   _collection: CollectionLike;
   _cache: VDocument[] | null;
   _refreshPending: boolean;
+  private initialized = false;
+  private retry?: ReturnType<typeof setTimeout>;
 
   constructor(query: QueryObject, queryOptions: QueryObject, collection: CollectionLike, options: ObserveOptions) {
     this._query = query;
@@ -42,11 +44,12 @@ class Observer {
       }
     };
     collection.on('change', listener);
-    this.refresh(true);
+    this.refresh();
 
     return {
       stop: function () {
         self._cache = null;
+        clearTimeout(self.retry);
         collection.removeListener('change', listener);
       }
     } as any;
@@ -82,10 +85,23 @@ class Observer {
     return true;
   }
 
-  refresh(initial?: boolean): void {
+  refresh(): void {
     const self = this;
     this._collection._getDocuments(this._query, function (err: Error | null, result?: VDocument[]) {
-      if (err || self._cache === null) return;
+      if (self._cache === null) return;
+      if (err) {
+        if (!self.initialized && self.retry === undefined) {
+          self.retry = setTimeout(() => {
+            self.retry = undefined;
+            self.refresh();
+          }, 1000);
+        }
+        return;
+      }
+      clearTimeout(self.retry);
+      self.retry = undefined;
+      const initial = !self.initialized;
+      self.initialized = true;
       if (initial && self._options.init) {
         self._cache = result!;
         self._options.init(result!);
