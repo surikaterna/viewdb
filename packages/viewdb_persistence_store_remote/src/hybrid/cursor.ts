@@ -42,7 +42,8 @@ class HybridCursor {
     var remoteData: any[] | null = null;
     var localErr: Error | null = null;
     var remoteErr: Error | null = null;
-    var kuery = new Kuery(this._query);
+    const query = this._query;
+    var kuery = new Kuery(query);
     var sort = this._sort;
     var limit = this._limit;
     var skip = this._skip;
@@ -69,10 +70,10 @@ class HybridCursor {
       remoteData = result;
       if (localData) {
         var combinedResult = kuery.find(reconcile(localData, remoteData!));
-        callback(null, combinedResult);
-        if (_.isFunction(self._onCacheUpdateCallback)) {
-          self._onCacheUpdateCallback(self._query, skip, limit, sort, project, combinedResult);
+        if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
+          self._onCacheUpdateCallback(query, skip, limit, sort, project, combinedResult);
         }
+        callback(null, combinedResult);
       }
     }
 
@@ -86,10 +87,10 @@ class HybridCursor {
       if (remoteData || remoteErr) {
         if (!(remoteErr && self._options.throwRemoteErr)) {
           var combinedResult = kuery.find(reconcile(localData!, remoteData || []));
-          callback(null, combinedResult);
-          if (_.isFunction(self._onCacheUpdateCallback)) {
-            self._onCacheUpdateCallback(self._query, skip, limit, sort, project, combinedResult);
+          if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
+            self._onCacheUpdateCallback(query, skip, limit, sort, project, combinedResult);
           }
+          callback(null, combinedResult);
         }
       } else {
         if (self._options.localFirst) {
@@ -289,6 +290,10 @@ class HybridCursor {
 
     var modifiedOptions = options;
     if (this._options.cacheQueries) {
+      if (this._remote instanceof RemoteCursor && this._remote._collection._client.waitsForReadiness) {
+        // Online-only live queries use the authoritative stream, not the read cache.
+        return new Observe(undefined, this._remote, this._options, options);
+      }
       modifiedOptions = Object.assign({}, options, { cacheCallback: this._onObserverCacheUpdate.bind(this), getCache: this._getObserverData.bind(this) });
     }
 

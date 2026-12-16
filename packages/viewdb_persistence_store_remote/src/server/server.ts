@@ -282,10 +282,10 @@ class ViewDbSocketServer {
                   initCursor.close(function (_err: Error | null) {});
                   return;
                 }
-                if (!err && result) {
+                if (!consumer.ready && !err && result) {
+                  consumer.ready = true;
                   sendChange(socket, { i: { r: result } }, request);
                 }
-                consumer.ready = true;
                 initCursor.close(function (_err: Error | null) {});
               });
             } else {
@@ -320,10 +320,11 @@ class ViewDbSocketServer {
             var observeOptions: any = {
               init: function (result: any) {
                 newShared.consumers.forEach(function (entry) {
+                  if (entry.ready) return;
+                  entry.ready = true;
                   if (entry.events.i) {
                     sendChange(entry.socket, { i: { r: result } }, entry.request);
                   }
-                  entry.ready = true;
                 });
               },
               added: function (e: any, index: number) {
@@ -400,6 +401,11 @@ class ViewDbSocketServer {
         throw new Error('Unknown request from client: ' + _.keys(request) + ' || ' + JSON.stringify(request.p));
       }
     });
+
+    // This server is constructed only after the authorized query handler is installed.
+    const ready = () => socket.emit('/vdb/ready');
+    socket.on('/vdb/ready/request', ready);
+    ready();
   }
 }
 

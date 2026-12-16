@@ -198,14 +198,10 @@ class Collection extends EventEmitter {
     if (queryObject.project) {
       cursor.project(queryObject.project);
     }
-    cursor
-      .toArray()
-      .then(function (res) {
-        callback(null, res);
-      })
-      .catch(function (err: Error) {
-        callback(err);
-      });
+    cursor.toArray().then(
+      (res) => callback(null, res),
+      (err: Error) => callback(err)
+    );
   }
 }
 

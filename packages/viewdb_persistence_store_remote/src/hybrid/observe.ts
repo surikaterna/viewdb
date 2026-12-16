@@ -76,6 +76,7 @@ class HybridObserver {
 
   constructor(localCursor: any, remoteCursor: any, collectionOptions: any, options: any) {
     var self = this;
+    let stopped = false;
 
     this._initialized = false;
     this._localCursor = localCursor;
@@ -97,16 +98,17 @@ class HybridObserver {
 
     var remoteOptions = buildOptions(this._remoteCache, _refresh, this._removed, true);
     if (!this._getCache) {
-      this._localHandle = this._localCursor.observe(buildOptions(this._localCache, _refresh, this._removed, false));
+      if (this._localCursor) this._localHandle = this._localCursor.observe(buildOptions(this._localCache, _refresh, this._removed, false));
       this._remoteHandle = this._remoteCursor.observe(remoteOptions);
     } else {
       this._getCache(function (err: Error | null, data: any) {
+        if (stopped) return;
         if (data) {
           self._remoteCache.concat(data);
           self.refresh();
           delete remoteOptions.init;
         }
-        self._remoteHandle = self._remoteCursor.observe(remoteOptions);
+        if (!stopped) self._remoteHandle = self._remoteCursor.observe(remoteOptions);
       });
 
       var cacheUpdater = function () {
@@ -119,10 +121,9 @@ class HybridObserver {
 
     return {
       stop: function () {
-        // Help garbage collection? :)
-        (this as any)._localCache = null;
-        (this as any)._remoteCache = null;
-        (this as any)._reconciledCache = null;
+        if (stopped) return;
+        stopped = true;
+        _refresh.cancel();
         self._localHandle && self._localHandle.stop();
         self._remoteHandle && self._remoteHandle.stop();
         clearInterval(self._cacheUpdaterInterval!);

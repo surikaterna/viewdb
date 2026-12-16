@@ -10,6 +10,7 @@ class Observer {
   _collection: CollectionLike;
   _cache: VDocument[] | null;
   _refreshPending: boolean;
+  private initialized = false;
 
   constructor(query: QueryObject, queryOptions: QueryObject, collection: CollectionLike, options: ObserveOptions) {
     this._query = query;
@@ -42,7 +43,7 @@ class Observer {
       }
     };
     collection.on('change', listener);
-    this.refresh(true);
+    this.refresh();
 
     return {
       stop: function () {
@@ -82,15 +83,26 @@ class Observer {
     return true;
   }
 
-  refresh(initial?: boolean): void {
+  refresh(retry = !this.initialized): void {
     const self = this;
     this._collection._getDocuments(this._query, function (err: Error | null, result?: VDocument[]) {
+      if (self._cache === null) return;
+      if (err) {
+        if (retry && !self.initialized) {
+          queueMicrotask(() => {
+            if (self._cache !== null && !self.initialized) self.refresh(false);
+          });
+        }
+        return;
+      }
+      const initial = !self.initialized;
+      self.initialized = true;
       if (initial && self._options.init) {
         self._cache = result!;
         self._options.init(result!);
       } else {
         const old = self._cache;
-        self._cache = merge(
+        const next = merge(
           old,
           result!,
           _.defaults(
@@ -105,6 +117,7 @@ class Observer {
             self._options
           )
         );
+        if (self._cache !== null) self._cache = next;
       }
     });
   }

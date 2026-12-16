@@ -72,28 +72,26 @@ describe('Observe', function () {
         collection.insert({ _id: 'echo' });
       });
     }));
-  it('#observe with remove', () =>
-    new Promise((resolve, reject) => {
-      var realDone = _.after(2, resolve);
-      var store = getVDb();
-      store.open().then(function () {
-        var cursor = store.collection(COLLECTION_NAME).find({});
-        var handle = cursor.observe({
-          added: function (x) {
-            expect(x._id).toBe('echo');
-            realDone();
-          },
-          removed: function () {
-            handle.stop();
-            realDone();
-          }
-        });
-        var coll = store.collection(COLLECTION_NAME);
-        coll.insert({ _id: 'echo' }, function () {
-          coll.remove({ _id: 'echo' }, function () {});
-        });
+  it('#observe with remove', async () => {
+    const store = getVDb();
+    await store.open();
+    const collection = store.collection(COLLECTION_NAME);
+    await collection.insert({ _id: 'echo' });
+    let handle;
+    const removed = new Promise((resolve, reject) => {
+      handle = collection.find({}).observe({
+        added: () => {
+          collection.deleteOne({ _id: 'echo' }).catch(reject);
+        },
+        removed: resolve
       });
-    }));
+    });
+    try {
+      expect(await removed).toEqual({ _id: 'echo' });
+    } finally {
+      handle.stop();
+    }
+  });
   it('#observe with query and insert', () =>
     new Promise((resolve, reject) => {
       var store = getVDb();
