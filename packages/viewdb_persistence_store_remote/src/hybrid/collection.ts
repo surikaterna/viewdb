@@ -66,7 +66,8 @@ class HybridCollection {
     limit: number,
     sort: Record<string, 1 | -1> | undefined,
     project: Record<string, 0 | 1> | undefined,
-    documents: any[]
+    documents: any[],
+    localDocuments?: any[]
   ): void {
     var self = this;
 
@@ -76,8 +77,10 @@ class HybridCollection {
 
     var cachedDateTime = new Date().getTime();
     var documentIds: any[] = [];
+    const localIds = localDocuments && _.isEmpty(project) ? new Set(localDocuments.map((document) => document._id)) : undefined;
     _.forEach(documents, function (document: any) {
       documentIds.push(document._id);
+      if (localIds?.has(document._id)) return;
 
       var isProjected = !_.isEmpty(project);
       var collection = self._local;

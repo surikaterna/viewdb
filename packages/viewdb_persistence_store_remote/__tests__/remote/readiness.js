@@ -269,11 +269,14 @@ it('caches a successful queued read without overwriting an intervening local wri
   const pending = read();
   await barrier();
   rows.save({ _id: 'local', held: true });
+  rows.insert({ _id: 'intervening', held: true });
   new ViewDbSocketServer(database, peer);
   const expected = expect.arrayContaining([expect.objectContaining({ _id: 'local', held: true }), expect.objectContaining({ _id: 'sailing' })]);
   expect(await pending).toEqual(expected);
   socket.disconnect();
-  expect(await read()).toEqual(expected);
+  const offline = await read();
+  expect(offline).toEqual(expected);
+  expect(offline.find(({ _id }) => _id === 'intervening')).toEqual({ _id: 'intervening', held: true });
 });
 
 it('refreshes an online-only hybrid observer without materializing live snapshots in the read cache', async (t) => {
