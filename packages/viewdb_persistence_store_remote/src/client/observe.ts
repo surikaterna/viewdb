@@ -39,7 +39,7 @@ class Observer {
     };
 
     var params = buildParams({ events: events }, query, collection);
-    let currentHandle: { stop: () => void };
+    let currentHandle: { stop: () => void } | undefined;
     let generation = 0;
     const startObserver = () => {
       const active = ++generation;
@@ -66,7 +66,8 @@ class Observer {
       stop: () => {
         if (stopped) return;
         stopped = true;
-        currentHandle.stop();
+        if (currentHandle) currentHandle.stop();
+        else collection._client.request({ 'observe.stop': { h: params.id } });
       }
     } as any;
   }

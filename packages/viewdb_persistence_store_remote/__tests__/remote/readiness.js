@@ -241,6 +241,41 @@ it('does not cache a local fallback after a readiness timeout or overwrite a new
   );
 });
 
+it('cancels a transport subscription that returns no stop handle', () => {
+  const subscribe = vi.fn();
+  const request = vi.fn();
+  const remote = new ViewDb(new Client({ subscribe, request }));
+  const handle = remote.collection('sailings').find({}).observe({ init: vi.fn() });
+  const [{ id }] = subscribe.mock.calls[0];
+  handle.stop();
+  handle.stop();
+  expect(request).toHaveBeenCalledExactlyOnceWith({ 'observe.stop': { h: id } });
+});
+
+it('caches a successful queued read without overwriting an intervening local write', async (t) => {
+  const { connect, barrier, socket, database, remote } = await setup(t);
+  const local = new ViewDb();
+  const rows = local.collection('sailings');
+  rows.save({ _id: 'local', held: false });
+  const hybrid = new Hybrid(local, remote, { cacheQueries: true, localFirst: false });
+  const read = () =>
+    new Promise((resolve, reject) =>
+      hybrid
+        .collection('sailings')
+        .find({})
+        .toArray((err, result) => (err ? reject(err) : resolve(result)))
+    );
+  const { peer } = await connect();
+  const pending = read();
+  await barrier();
+  rows.save({ _id: 'local', held: true });
+  new ViewDbSocketServer(database, peer);
+  const expected = expect.arrayContaining([expect.objectContaining({ _id: 'local', held: true }), expect.objectContaining({ _id: 'sailing' })]);
+  expect(await pending).toEqual(expected);
+  socket.disconnect();
+  expect(await read()).toEqual(expected);
+});
+
 it('refreshes an online-only hybrid observer without materializing live snapshots in the read cache', async (t) => {
   const { connect, barrier, socket, database, remote } = await setup(t);
   const local = new ViewDb();

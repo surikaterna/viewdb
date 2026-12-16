@@ -43,7 +43,7 @@ class HybridCursor {
     var localErr: Error | null = null;
     var remoteErr: Error | null = null;
     const query = this._query;
-    const cacheResult = !(this._remote instanceof RemoteCursor && this._remote._collection._client.waitsForReadiness);
+    const refreshLocal = this._remote instanceof RemoteCursor && this._remote._collection._client.waitsForReadiness;
     var kuery = new Kuery(query);
     var sort = this._sort;
     var limit = this._limit;
@@ -69,10 +69,14 @@ class HybridCursor {
         }
       }
       remoteData = result;
+      if (localData && !err && refreshLocal && self._options.cacheQueries) {
+        self._local.toArray(localResult);
+        return;
+      }
       if (localData) {
         var combinedResult = kuery.find(reconcile(localData, remoteData!));
         callback(null, combinedResult);
-        if (cacheResult && !remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
+        if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
           self._onCacheUpdateCallback(query, skip, limit, sort, project, combinedResult);
         }
       }
@@ -89,7 +93,7 @@ class HybridCursor {
         if (!(remoteErr && self._options.throwRemoteErr)) {
           var combinedResult = kuery.find(reconcile(localData!, remoteData || []));
           callback(null, combinedResult);
-          if (cacheResult && !remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
+          if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
             self._onCacheUpdateCallback(query, skip, limit, sort, project, combinedResult);
           }
         }
