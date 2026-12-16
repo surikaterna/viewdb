@@ -2,6 +2,33 @@ var ViewDb = require('..');
 var _ = require('lodash');
 
 describe('Observe', () => {
+  it('keeps its snapshot after a failed read and ignores reads that finish after stop', () => {
+    const { EventEmitter } = require('node:events');
+    const collection = new EventEmitter();
+    let complete;
+    collection._getDocuments = (_query, callback) => {
+      complete = callback;
+    };
+    const initial = vi.fn();
+    const changed = vi.fn();
+    const removed = vi.fn();
+    const handle = new ViewDb.Observer({ query: {} }, {}, collection, { init: initial, changed, removed });
+    complete(new Error('initial read interrupted'));
+    collection.emit('change');
+    const original = { _id: 'a', held: false };
+    complete(null, [original]);
+    expect(initial).toHaveBeenCalledExactlyOnceWith([original]);
+    collection.emit('change');
+    complete(new Error('refresh interrupted'));
+    const updated = { _id: 'a', held: true };
+    collection.emit('change');
+    complete(null, [updated]);
+    expect(changed).toHaveBeenCalledExactlyOnceWith(original, updated, 0);
+    collection.emit('change');
+    handle.stop();
+    complete(null, []);
+    expect(removed).not.toHaveBeenCalled();
+  });
   it('#observe with insert', () =>
     new Promise((resolve, reject) => {
       var store = new ViewDb();
