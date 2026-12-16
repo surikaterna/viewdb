@@ -8,6 +8,7 @@ class Cursor {
   _cursor: FindCursor<MongoDocument>;
   _oplogListener: any;
   _collection: any;
+  private observing = false;
 
   constructor(collection: any, query: any, options: any, cursor: FindCursor<MongoDocument>, oplogListener?: any) {
     this._query = { ...options, ...query };
@@ -41,6 +42,7 @@ class Cursor {
   }
 
   observe(options: any): any {
+    this.observing = true;
     return new Observer(this._query, this._queryOptions, this._collection, options, this._oplogListener);
   }
 
@@ -66,7 +68,7 @@ class Cursor {
   }
 
   _refresh(): void {
-    this._collection.emit('change', {});
+    if (this.observing) this._collection.emit('change', {});
   }
 
   rewind(): any {

@@ -43,6 +43,7 @@ class HybridCursor {
     var localErr: Error | null = null;
     var remoteErr: Error | null = null;
     const query = this._query;
+    const cacheResult = !(this._remote instanceof RemoteCursor && this._remote._collection._client.waitsForReadiness);
     var kuery = new Kuery(query);
     var sort = this._sort;
     var limit = this._limit;
@@ -71,7 +72,7 @@ class HybridCursor {
       if (localData) {
         var combinedResult = kuery.find(reconcile(localData, remoteData!));
         callback(null, combinedResult);
-        if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
+        if (cacheResult && !remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
           self._onCacheUpdateCallback(query, skip, limit, sort, project, combinedResult);
         }
       }
@@ -88,7 +89,7 @@ class HybridCursor {
         if (!(remoteErr && self._options.throwRemoteErr)) {
           var combinedResult = kuery.find(reconcile(localData!, remoteData || []));
           callback(null, combinedResult);
-          if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
+          if (cacheResult && !remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
             self._onCacheUpdateCallback(query, skip, limit, sort, project, combinedResult);
           }
         }
@@ -290,7 +291,17 @@ class HybridCursor {
 
     var modifiedOptions = options;
     if (this._options.cacheQueries && this._remote instanceof RemoteCursor && this._remote._collection._client.waitsForReadiness) {
-      return new Observe(undefined, this._remote, this._options, options);
+      if (this._project?._id !== 0) return new Observe(undefined, this._remote, this._options, options);
+      this._remote.project(_.omit(this._project, '_id'));
+      const hideId = (row: any) => _.omit(row, '_id');
+      return new Observe(undefined, this._remote, this._options, {
+        ...options,
+        init: options.init && ((rows: any[]) => options.init(rows.map(hideId))),
+        added: options.added && ((row: any, index: number) => options.added(hideId(row), index)),
+        removed: options.removed && ((row: any, index: number) => options.removed(hideId(row), index)),
+        changed: options.changed && ((before: any, after: any, index: number) => options.changed(hideId(before), hideId(after), index)),
+        moved: options.moved && ((row: any, from: number, to: number) => options.moved(hideId(row), from, to))
+      });
     }
     if (this._options.cacheQueries) {
       modifiedOptions = Object.assign({}, options, { cacheCallback: this._onObserverCacheUpdate.bind(this), getCache: this._getObserverData.bind(this) });
