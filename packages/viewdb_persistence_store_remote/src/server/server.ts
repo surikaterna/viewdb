@@ -32,8 +32,8 @@ interface ObserveRegistration {
   token: number;
 }
 
-function observeKey(collection: string, query: any, sort?: any, limit?: any, skip?: any, project?: any): string {
-  return JSON.stringify({ collection, query, sort, limit, skip, project });
+function observeKey(collection: string, query: any, sort?: any, limit?: any, skip?: any, project?: any, replay?: string): string {
+  return JSON.stringify({ collection, query, sort, limit, skip, project, replay });
 }
 
 function getSharedRegistry(viewdb: any): Map<string, SharedObserver> {
@@ -126,7 +126,15 @@ function stopRegisteredObserver(registry: Map<string, SharedObserver>, observer:
 }
 
 class ViewDbSocketServer {
-  constructor(viewdb: any, socket: VdbSocket, queryDecorator?: any, globalLimit?: number, readPreference?: any, batchMs?: number) {
+  constructor(
+    viewdb: any,
+    socket: VdbSocket,
+    queryDecorator?: any,
+    globalLimit?: number,
+    readPreference?: any,
+    batchMs?: number,
+    contextReady?: Promise<void>
+  ) {
     var _observers: Record<string, ObserveRegistration> = {};
     var _queryDecorator: any;
     var _socketId = Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -243,9 +251,16 @@ class ViewDbSocketServer {
           }
           var effectiveLimit = _.isNumber(request.p.limit) ? request.p.limit : globalLimit && _.isNumber(globalLimit) ? globalLimit : undefined;
 
-          var key = observeKey(request.p.collection, decoratedQuery, request.p.sort, effectiveLimit, request.p.skip, request.p.project);
-
           var consumerId = _socketId + ':' + observeId;
+          var key = observeKey(
+            request.p.collection,
+            decoratedQuery,
+            request.p.sort,
+            effectiveLimit,
+            request.p.skip,
+            request.p.project,
+            request.p.replay === true ? consumerId : undefined
+          );
           var events = request.p.events || { i: true, a: true, r: true, c: true, m: true };
 
           var consumer: ConsumerCallbacks = {
@@ -400,6 +415,17 @@ class ViewDbSocketServer {
         throw new Error('Unknown request from client: ' + _.keys(request) + ' || ' + JSON.stringify(request.p));
       }
     });
+    let canAnnounce = !contextReady;
+    const ready = () => {
+      if (canAnnounce && !_disconnected) socket.emit('/vdb/ready');
+    };
+    socket.on('/vdb/ready/request', ready);
+    if (contextReady) {
+      void contextReady.then(() => {
+        canAnnounce = true;
+        ready();
+      });
+    } else ready();
   }
 }
 
