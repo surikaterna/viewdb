@@ -123,6 +123,52 @@ describe('Observe', function () {
     }
   });
 
+  it('removes the correct projected row when the projection excludes its identity', async () => {
+    const store = getVDb();
+    await store.open();
+    const collection = store.collection(COLLECTION_NAME);
+    await collection.insert([
+      { _id: 'a', name: 'same' },
+      { _id: 'b', name: 'same' }
+    ]);
+    const init = vi.fn();
+    const removed = vi.fn();
+    const handle = collection.find({}).sort({ _id: 1 }).project({ _id: 0, name: 1 }).observe({ init, removed });
+    try {
+      await vi.waitFor(() => expect(init).toHaveBeenCalledExactlyOnceWith([{ name: 'same' }, { name: 'same' }]));
+      await collection.deleteOne({ _id: 'b' });
+      await vi.waitFor(() => expect(removed).toHaveBeenCalledExactlyOnceWith({ name: 'same' }, 1));
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it.each([false, true])('does not publish a failed oplog baseline (stopped: %s)', (stopped) => {
+    vi.useFakeTimers();
+    const rows = [{ _id: 'a', held: true }];
+    const init = vi.fn();
+    const listen = vi.fn(() => ({ dispose() {} }));
+    const read = vi.fn((_query, done) => done(null, rows)).mockImplementationOnce((_query, done) => done(new Error('interrupted')));
+    const collection = { _collection: { s: { namespace: 'observe' } }, _getDocuments: read };
+    const handle = new Observer({ query: {} }, {}, collection, { init }, { listen });
+    try {
+      expect(init).not.toHaveBeenCalled();
+      expect(listen).not.toHaveBeenCalled();
+      if (stopped) handle.stop();
+      vi.runOnlyPendingTimers();
+      if (stopped) {
+        expect(init).not.toHaveBeenCalled();
+        expect(listen).not.toHaveBeenCalled();
+      } else {
+        expect(init).toHaveBeenCalledExactlyOnceWith(rows);
+        expect(listen).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      handle.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it('#oplog observe keeps cache index in sync after remove shifts and update', () => {
     var buildDoc = function (id) {
       return {

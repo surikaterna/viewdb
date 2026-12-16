@@ -217,6 +217,30 @@ it('fails queued reads on readiness timeout and recovers active observers when t
   expect(database._getObserverStats().totalConsumerCount).toBe(0);
 });
 
+it('does not cache a local fallback after a readiness timeout or overwrite a newer local write', async (t) => {
+  const { connect, database, remote, states } = await setup(t, 250);
+  const local = new ViewDb();
+  const localRows = local.collection('sailings');
+  const old = { _id: 'local', held: false };
+  const updated = { ...old, held: true };
+  localRows.save(old);
+  const hybrid = new Hybrid(local, remote, { cacheQueries: true, localFirst: false });
+  const read = (collection) => new Promise((resolve, reject) => collection.find({}).toArray((err, rows) => (err ? reject(err) : resolve(rows))));
+  const { peer } = await connect();
+  const pending = read(hybrid.collection('sailings'));
+  await vi.waitFor(() => expect(states).toHaveBeenLastCalledWith('waiting'));
+  await new Promise((resolve) => setImmediate(resolve));
+  localRows.save(updated);
+  await pending;
+  expect(states).toHaveBeenLastCalledWith('failed');
+  expect(await read(localRows)).toEqual([updated]);
+  new ViewDbSocketServer(database, peer);
+  await vi.waitFor(() => expect(states).toHaveBeenLastCalledWith('ready'));
+  expect(await read(hybrid.collection('sailings'))).toEqual(
+    expect.arrayContaining([expect.objectContaining(updated), expect.objectContaining({ _id: 'sailing', held: false })])
+  );
+});
+
 it('refreshes an online-only hybrid observer without materializing live snapshots in the read cache', async (t) => {
   const { connect, barrier, socket, database, remote } = await setup(t);
   const local = new ViewDb();
