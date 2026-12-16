@@ -1,165 +1,86 @@
-var ViewDb = require('../..');
-var ViewDbTimestampPlugin = require('../..').plugins.TimestampPlugin;
-var ViewDBVersioningPlugin = require('../..').plugins.VersioningPlugin;
+const ViewDb = require('../..');
+const { TimestampPlugin, VersioningPlugin } = ViewDb.plugins;
+
+const createdAt = Date.UTC(2026, 0, 1);
+const updatedAt = createdAt + 1_000;
+
+function readDocuments(collection) {
+  return new Promise((resolve, reject) => {
+    collection
+      .find({})
+      .sort({ _id: 1 })
+      .toArray((err, documents) => (err ? reject(err) : resolve(documents)));
+  });
+}
 
 describe('Viewdb timestamp plugin', () => {
-  it('should add changeDateTime and createDateTime timestamp on insert', () =>
-    new Promise((resolve, reject) => {
-      var viewDb = new ViewDb();
-      new ViewDbTimestampPlugin(viewDb);
-      new ViewDBVersioningPlugin(viewDb);
-      var obj = { id: '123' };
-      var collection = viewDb.collection('test');
-      var currentTime = new Date().valueOf();
+  let collection;
 
-      // wait before update operation to check for lastModified updated
-      setTimeout(function () {
-        collection.insert(obj, function () {
-          collection.find({ id: '123' }).toArray(function (err, objects) {
-            var object = objects[0];
-            expect(object.createDateTime).exists;
-            if (currentTime < object.createDateTime) {
-              resolve();
-            } else {
-              reject(new Error('Timestamp was not renewed'));
-            }
-          });
-        });
-      }, 5);
-    }));
-  it('should add changeDateTime and createDateTime timestamp on bulk insert', () =>
-    new Promise((resolve, reject) => {
-      var viewDb = new ViewDb();
-      new ViewDbTimestampPlugin(viewDb);
-      new ViewDBVersioningPlugin(viewDb);
-      var collection = viewDb.collection('test');
-      var currentTime = new Date().valueOf();
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(createdAt);
+    const viewDb = new ViewDb();
+    new TimestampPlugin(viewDb);
+    new VersioningPlugin(viewDb);
+    collection = viewDb.collection('test');
+  });
 
-      // wait before update operation to check for lastModified updated
-      setTimeout(function () {
-        collection.insert([{ _id: '123' }, { _id: '999' }], function () {
-          collection.find({}).toArray(function (err, objects) {
-            var hasError = false;
-            objects.forEach(function (object) {
-              expect(object.createDateTime).exists;
-              if (currentTime >= object.createDateTime) {
-                hasError = true;
-              }
-            });
-            (hasError && reject(new Error('Timestamp was not renewed'))) || resolve();
-          });
-        });
-      });
-    }));
-  it('should update changeDateTime on bulk save', () =>
-    new Promise((resolve, reject) => {
-      var viewDb = new ViewDb();
-      new ViewDbTimestampPlugin(viewDb);
-      new ViewDBVersioningPlugin(viewDb);
-      var collection = viewDb.collection('test');
+  afterEach(() => vi.useRealTimers());
 
-      collection.insert([{ _id: '123' }, { _id: '999' }]);
-      collection.find({}).toArray(function (err, objects) {
-        var insertTime = objects[0].createDateTime;
-        var updateTime = objects[0].changeDateTime;
-        expect(insertTime).toBeDefined();
-        expect(insertTime).toBe(updateTime);
-        setTimeout(function () {
-          collection.save(
-            [
-              { _id: '123', name: 'Pelle', createDateTime: insertTime, changeDateTime: insertTime },
-              { _id: '999', name: 'Kalle', createDateTime: insertTime, changeDateTime: insertTime }
-            ],
-            function () {
-              collection.find({}).toArray(function (err, objects) {
-                objects.forEach(function (object) {
-                  expect(object.createDateTime).toBe(insertTime);
-                  expect(object.changeDateTime).toBeGreaterThan(insertTime);
-                });
-                resolve();
-              });
-            }
-          );
-        }, 100);
-      });
+  it('should add changeDateTime and createDateTime timestamp on insert', async () => {
+    collection.insert({ id: '123' });
+    expect(await readDocuments(collection)).toEqual([expect.objectContaining({ id: '123', createDateTime: createdAt, changeDateTime: createdAt })]);
+  });
 
-      // wait before update operation to check for lastModified updated
-    }));
-  it('should update changeDateTime on save', () =>
-    new Promise((resolve, reject) => {
-      var viewDb = new ViewDb();
-      new ViewDbTimestampPlugin(viewDb);
-      new ViewDBVersioningPlugin(viewDb);
-      var obj = { id: '123' };
-      var insertTime;
-      var collection = viewDb.collection('test');
+  it('should add changeDateTime and createDateTime timestamp on bulk insert', async () => {
+    collection.insert([{ _id: '123' }, { _id: '999' }]);
+    expect(await readDocuments(collection)).toEqual([
+      expect.objectContaining({ _id: '123', createDateTime: createdAt, changeDateTime: createdAt }),
+      expect.objectContaining({ _id: '999', createDateTime: createdAt, changeDateTime: createdAt })
+    ]);
+  });
 
-      collection.insert(obj);
-      collection.find({ id: '123' }).toArray(function (err, objects) {
-        var object = objects[0];
-        insertTime = object.createDateTime;
-      });
+  it('should update changeDateTime on bulk save', async () => {
+    collection.insert([{ _id: '123' }, { _id: '999' }]);
+    const [first, second] = await readDocuments(collection);
+    vi.setSystemTime(updatedAt);
+    collection.save([
+      { ...first, name: 'Pelle' },
+      { ...second, name: 'Kalle' }
+    ]);
+    expect(await readDocuments(collection)).toEqual([
+      expect.objectContaining({ _id: '123', name: 'Pelle', createDateTime: createdAt, changeDateTime: updatedAt }),
+      expect.objectContaining({ _id: '999', name: 'Kalle', createDateTime: createdAt, changeDateTime: updatedAt })
+    ]);
+  });
 
-      // wait before update operation to check for changeDateTime updated
-      setTimeout(function () {
-        obj.name = 'Pelle';
-        collection.save(obj);
-        collection.find({ id: '123' }).toArray(function (err, objects) {
-          var object = objects[0];
-          expect(object.createDateTime).toBe(insertTime);
-          expect(object.changeDateTime).toBeGreaterThan(insertTime);
-          resolve();
-        });
-      }, 10);
-    }));
+  it('should update changeDateTime on save', async () => {
+    collection.insert({ id: '123' });
+    const [document] = await readDocuments(collection);
+    vi.setSystemTime(updatedAt);
+    collection.save({ ...document, name: 'Pelle' });
+    expect(await readDocuments(collection)).toEqual([
+      expect.objectContaining({ id: '123', name: 'Pelle', createDateTime: createdAt, changeDateTime: updatedAt })
+    ]);
+  });
 
-  it('should skip changing timestamp with skipTimestamp option on save', () =>
-    new Promise((resolve, reject) => {
-      var viewDb = new ViewDb();
-      new ViewDbTimestampPlugin(viewDb);
-      new ViewDBVersioningPlugin(viewDb);
-      var obj = { id: '123' };
-      var insertTime;
-      var collection = viewDb.collection('test');
+  it('should skip changing timestamp with skipTimestamp option on save', async () => {
+    collection.insert({ id: '123' });
+    const [document] = await readDocuments(collection);
+    vi.setSystemTime(updatedAt);
+    collection.save({ ...document, name: 'Pelle' }, { skipTimestamp: true });
+    expect(await readDocuments(collection)).toEqual([
+      expect.objectContaining({ id: '123', name: 'Pelle', createDateTime: createdAt, changeDateTime: createdAt })
+    ]);
+  });
 
-      collection.insert(obj);
-      collection.find({ id: '123' }).toArray(function (err, objects) {
-        var object = objects[0];
-        insertTime = object.createDateTime;
-      });
-
-      // wait before update operation to check for changeDateTime updated
-      setTimeout(function () {
-        obj.name = 'Pelle';
-        collection.save(obj, { skipTimestamp: true }, function () {
-          collection.find({ id: '123' }).toArray(function (err, objects) {
-            var object = objects[0];
-            expect(object.createDateTime).toBe(insertTime);
-            expect(object.changeDateTime).toBe(insertTime);
-            resolve();
-          });
-        });
-      }, 10);
-    }));
-
-  it('should work together with version plugin', () =>
-    new Promise((resolve, reject) => {
-      var viewDb = new ViewDb();
-      new ViewDbTimestampPlugin(viewDb);
-      new ViewDBVersioningPlugin(viewDb);
-      var obj = { id: '123' };
-      var collection = viewDb.collection('test');
-      collection.insert(obj);
-      obj.name = 'Pelle';
-      obj.version = undefined;
-      collection.save(obj);
-      collection.find({ id: '123' }).toArray(function (err, objects) {
-        var object = objects[0];
-        expect(object.version).toBe(0);
-        expect(object.name).toBe('Pelle');
-        expect(object.createDateTime).exists;
-        expect(object.changeDateTime).exists;
-        resolve();
-      });
-    }));
+  it('should work together with version plugin', async () => {
+    collection.insert({ id: '123' });
+    const [document] = await readDocuments(collection);
+    vi.setSystemTime(updatedAt);
+    collection.save({ ...document, name: 'Pelle' });
+    expect(await readDocuments(collection)).toEqual([
+      expect.objectContaining({ id: '123', name: 'Pelle', version: 1, createDateTime: createdAt, changeDateTime: updatedAt })
+    ]);
+  });
 });
