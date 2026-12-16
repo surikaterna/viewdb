@@ -169,6 +169,28 @@ describe('Observe', function () {
     }
   });
 
+  it('preserves the full oplog insert when the projection is empty', () => {
+    const added = vi.fn();
+    const collection = {
+      _collection: { s: { namespace: 'observe' } },
+      _getDocuments: (_query, done) => done(null, [])
+    };
+    let emit;
+    const oplogListener = {
+      listen(_namespace, onOperation, context) {
+        emit = onOperation.bind(context);
+        return { dispose() {} };
+      }
+    };
+    const handle = new Observer({ query: {} }, { project: {} }, collection, { added }, oplogListener);
+    try {
+      emit({ op: 'i', o: { _id: 'a', name: 'new', details: { active: true } } });
+      expect(added).toHaveBeenCalledExactlyOnceWith({ _id: 'a', name: 'new', details: { active: true } }, 0);
+    } finally {
+      handle.stop();
+    }
+  });
+
   it('#oplog observe keeps cache index in sync after remove shifts and update', () => {
     var buildDoc = function (id) {
       return {

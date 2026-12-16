@@ -252,6 +252,36 @@ it('cancels a transport subscription that returns no stop handle', () => {
   expect(request).toHaveBeenCalledExactlyOnceWith({ 'observe.stop': { h: id } });
 });
 
+it('keeps the original queued query and does not write its result over a local edit outside that query', async (t) => {
+  const { connect, barrier, socket, database, remote } = await setup(t);
+  const local = new ViewDb();
+  const rows = local.collection('sailings');
+  rows.insert([
+    { _id: 'sailing', held: false },
+    { _id: 'original', held: false }
+  ]);
+  const hybrid = new Hybrid(local, remote, { cacheQueries: true, localFirst: false });
+  const collection = hybrid.collection('sailings');
+  const cursor = collection.find({ held: false });
+  const read = (source) => new Promise((resolve, reject) => source.toArray((err, result) => (err ? reject(err) : resolve(result))));
+  const { peer } = await connect();
+  const pending = read(cursor);
+  await barrier();
+  rows.save({ _id: 'sailing', held: true });
+  cursor.updateQuery({ held: true });
+  new ViewDbSocketServer(database, peer);
+  const result = await pending;
+  expect(result).toEqual(
+    expect.arrayContaining([
+      { _id: 'original', held: false },
+      { _id: 'sailing', held: false }
+    ])
+  );
+  expect(await read(rows.find({ _id: 'sailing' }))).toEqual([{ _id: 'sailing', held: true }]);
+  socket.disconnect();
+  expect(await read(collection.find({ held: false }))).toEqual(result);
+});
+
 it('caches a successful queued read without overwriting an intervening local write', async (t) => {
   const { connect, barrier, socket, database, remote } = await setup(t);
   const local = new ViewDb();

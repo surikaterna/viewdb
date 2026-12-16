@@ -174,7 +174,7 @@ class Observer {
         var document = doc.o;
         var project = this._queryOptions.project;
 
-        if (project) {
+        if (project && !_.isEmpty(project)) {
           document = projectDocument(document, project);
         }
 

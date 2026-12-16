@@ -1,6 +1,7 @@
 /** Minimal socket interface — compatible with socket.io Socket */
 export interface VdbSocket {
   connected?: boolean;
+  sendBuffer?: { data?: readonly unknown[] }[];
   off?(event: string, callback: (...args: any[]) => void): any;
   emit(event: string, ...args: any[]): any;
   on(event: string, callback: (...args: any[]) => void): any;

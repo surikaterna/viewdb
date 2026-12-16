@@ -107,14 +107,32 @@ class Client {
 
   private send(request: Request): void {
     request.sent = true;
-    if (!request.callback) this.requests.delete(request.id);
-    this.socket!.emit('/vdb/request', { i: request.id, p: request.payload });
+    if (!this.emit(this.socket!, '/vdb/request', { i: request.id, p: request.payload })) {
+      request.sent = false;
+    } else if (!request.callback) {
+      this.requests.delete(request.id);
+    }
+  }
+
+  private emit(socket: VdbSocket, event: string, payload: object): boolean {
+    socket.emit(event, payload);
+    const buffer = this.waitsForReadiness ? socket.sendBuffer : undefined;
+    if (buffer) {
+      const data = buffer[buffer.length - 1]?.data;
+      if (data?.[0] === event && data[1] === payload) {
+        // Socket.IO can buffer even volatile emits after heartbeat expiry but before
+        // disconnect. Remove only our packet: the buffer flushes before `connect`.
+        buffer.pop();
+        return false;
+      }
+    }
+    return true;
   }
 
   private stopOnServer(socket: VdbSocket, request: Request): void {
     if (!request.sent || (this.waitsForReadiness && !socket.connected) || !request.payload.observe || !request.payload.id) return;
     // Legacy Socket.IO clients buffer both the registration and its cancellation.
-    socket.emit('/vdb/request', { i: nextRequestId++, p: { 'observe.stop': { h: request.payload.id } } });
+    this.emit(socket, '/vdb/request', { i: nextRequestId++, p: { 'observe.stop': { h: request.payload.id } } });
   }
 
   private onResponse({ i, p, e }: { i: number; p?: unknown; e?: string }): void {
@@ -140,7 +158,7 @@ class Client {
     this.setState('waiting');
     // Ask after the current turn, so synchronous app listeners can restore context first.
     queueMicrotask(() => {
-      if (this.socket === socket && socket.connected && this.state === 'waiting') socket.emit('/vdb/ready/request');
+      if (this.socket === socket && socket.connected && this.state === 'waiting') this.emit(socket, '/vdb/ready/request', {});
     });
   };
 

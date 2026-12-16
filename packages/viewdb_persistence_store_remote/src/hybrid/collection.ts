@@ -25,7 +25,9 @@ class HybridCollection {
       this._local.find(query, options),
       this._remote.find(query, options),
       options,
-      Object.assign({}, this._options, { onCacheUpdateCallback: this._cacheQuery.bind(this), getCachedData: this._getCachedData.bind(this) })
+      Object.assign({}, this._options, { onCacheUpdateCallback: this._cacheQuery.bind(this), getCachedData: this._getCachedData.bind(this) }),
+      (filter: any) => this._local.find(filter, options),
+      (filter: any) => this._remote.find(filter, options)
     );
   }
 
@@ -67,7 +69,7 @@ class HybridCollection {
     sort: Record<string, 1 | -1> | undefined,
     project: Record<string, 0 | 1> | undefined,
     documents: any[],
-    localDocuments?: any[]
+    snapshot = false
   ): void {
     var self = this;
 
@@ -76,11 +78,15 @@ class HybridCollection {
     }
 
     var cachedDateTime = new Date().getTime();
+    const queryHash = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort, project);
+    if (snapshot) {
+      this._cacheCollection.save({ _id: queryHash, createDateTime: cachedDateTime, documents }, { skipVersioning: true, skipTimestamp: true });
+      return;
+    }
+
     var documentIds: any[] = [];
-    const localIds = localDocuments && _.isEmpty(project) ? new Set(localDocuments.map((document) => document._id)) : undefined;
     _.forEach(documents, function (document: any) {
       documentIds.push(document._id);
-      if (localIds?.has(document._id)) return;
 
       var isProjected = !_.isEmpty(project);
       var collection = self._local;
@@ -91,7 +97,6 @@ class HybridCollection {
       collection.save(Object.assign({}, document, { _insertedAt: cachedDateTime }), { skipVersioning: true, skipTimestamp: true });
     });
 
-    var queryHash = cacheUtils.generateQueryHash(query, self._name, skip, limit, sort, project);
     this._cacheCollection.save({ _id: queryHash, createDateTime: cachedDateTime, resultSet: documentIds }, { skipVersioning: true, skipTimestamp: true });
   }
 
@@ -104,12 +109,17 @@ class HybridCollection {
     callback: any
   ): void {
     var self = this;
-    this._getCachedIds(query, skip, limit, sort, function (ids: any) {
-      if (!ids) {
+    this._getCacheEntry(query, skip, limit, sort, project, function (entry: any) {
+      if (!entry) {
         callback(undefined);
         return;
       }
 
+      if (entry.documents) {
+        callback(null, entry.documents);
+        return;
+      }
+      const ids = entry.resultSet;
       var collection = self._local;
       var isProjected = !_.isEmpty(project);
       if (isProjected) {
@@ -119,6 +129,7 @@ class HybridCollection {
       collection.find({ _id: { $in: ids } }).toArray(function (cacheError: Error | null, cachedResults: any) {
         if (cacheError) {
           callback(cacheError, cachedResults);
+          return;
         }
 
         if (ids.length !== cachedResults.length) {
@@ -131,13 +142,20 @@ class HybridCollection {
     });
   }
 
-  _getCachedIds(query: any, skip: number, limit: number, sort: Record<string, 1 | -1> | undefined, callback: any): void {
+  _getCacheEntry(
+    query: any,
+    skip: number,
+    limit: number,
+    sort: Record<string, 1 | -1> | undefined,
+    project: Record<string, 0 | 1> | undefined,
+    callback: any
+  ): void {
     if (!this._cacheCollection || !this._options.cacheLifeTime) {
       callback(undefined);
       return;
     }
 
-    var queryHash = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort);
+    var queryHash = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort, project);
     var minimumChangeDateTime = new Date();
     minimumChangeDateTime.setMinutes(minimumChangeDateTime.getMinutes() - this._options.cacheLifeTime);
     var minTimeEpoch = minimumChangeDateTime.getTime();
@@ -149,7 +167,7 @@ class HybridCollection {
         callback(undefined);
         return;
       }
-      callback(result[0].resultSet);
+      callback(result[0]);
     });
   }
 }

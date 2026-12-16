@@ -2,6 +2,18 @@ var Cursor = require('../../dist/hybrid/cursor');
 var LocalCursor = require('viewdb').Cursor;
 var should = require('should');
 
+function createCursor(query, local, remote, findOptions, options) {
+  return new Cursor(
+    query,
+    local,
+    remote,
+    findOptions,
+    options,
+    () => local,
+    () => remote
+  );
+}
+
 describe('Cursor', function () {
   it('#toArray should return remote', () =>
     new Promise((resolve, reject) => {
@@ -11,7 +23,7 @@ describe('Cursor', function () {
       var rcursor = new LocalCursor(null, {}, null, function (query, callback) {
         callback(null, [{ _id: 1 }, { _id: 2 }]);
       });
-      var hcursor = new Cursor({}, lcursor, rcursor, {}, {});
+      var hcursor = createCursor({}, lcursor, rcursor, {}, {});
       hcursor.toArray(function (err, result) {
         result.length.should.equal(2);
         resolve();
@@ -25,7 +37,7 @@ describe('Cursor', function () {
       var rcursor = new LocalCursor(null, {}, null, function (query, callback) {
         callback(null, [{ _id: 1 }, { _id: 2 }]);
       });
-      var hcursor = new Cursor({}, lcursor, rcursor, {}, { localFirst: true });
+      var hcursor = createCursor({}, lcursor, rcursor, {}, { localFirst: true });
       var calls = 0;
       hcursor.toArray(function (err, result) {
         if (++calls === 2) {
@@ -41,7 +53,7 @@ describe('Cursor', function () {
       var rcursor = new LocalCursor(null, {}, null, function (query, callback) {
         callback(null, [{ _id: 1 }, { _id: 2 }]);
       });
-      var hcursor = new Cursor({}, lcursor, rcursor, {}, { localFirst: false });
+      var hcursor = createCursor({}, lcursor, rcursor, {}, { localFirst: false });
       var calls = 0;
       hcursor.toArray(function (err, result) {
         resolve();
@@ -61,7 +73,7 @@ describe('Cursor', function () {
           { _id: 2, version: 1, local: false }
         ]);
       });
-      var hcursor = new Cursor({}, lcursor, rcursor, {}, { localFirst: false });
+      var hcursor = createCursor({}, lcursor, rcursor, {}, { localFirst: false });
       var calls = 0;
       hcursor.toArray(function (err, result) {
         result[0].local.should.not.be.true;
@@ -86,7 +98,7 @@ describe('Cursor', function () {
           { _id: 2, version: 1, local: false }
         ]);
       });
-      var hcursor = new Cursor({}, lcursor, rcursor, {}, { localFirst: false });
+      var hcursor = createCursor({}, lcursor, rcursor, {}, { localFirst: false });
       var calls = 0;
       hcursor.toArray(function (err, result) {
         result[0].local.should.not.be.true;
@@ -105,7 +117,7 @@ describe('Cursor', function () {
           { _id: 2, version: 1, local: false }
         ]);
       });
-      var hcursor = new Cursor({}, lcursor, rcursor, {}, { localFirst: false });
+      var hcursor = createCursor({}, lcursor, rcursor, {}, { localFirst: false });
       var calls = 0;
       hcursor.toArray(function (err, result) {
         should.exist(err);
@@ -123,7 +135,7 @@ describe('Cursor', function () {
       var rcursor = new LocalCursor(null, {}, null, function (query, callback) {
         callback(new Error());
       });
-      var hcursor = new Cursor({}, lcursor, rcursor, {}, { localFirst: false, throwRemoteErr: true });
+      var hcursor = createCursor({}, lcursor, rcursor, {}, { localFirst: false, throwRemoteErr: true });
       var calls = 0;
       hcursor.toArray(function (err, result) {
         should.exist(err);
@@ -141,7 +153,7 @@ describe('Cursor', function () {
       var rcursor = new LocalCursor(null, {}, null, function (query, callback) {
         callback(new Error());
       });
-      var hcursor = new Cursor({}, lcursor, rcursor, {}, { localFirst: false, throwRemoteErr: false });
+      var hcursor = createCursor({}, lcursor, rcursor, {}, { localFirst: false, throwRemoteErr: false });
       var calls = 0;
       hcursor.toArray(function (err, result) {
         should.not.exist(err);
@@ -179,7 +191,7 @@ describe('Cursor', function () {
       var rcursor = new LocalCursor(null, query, null, function (query, callback) {
         callback(new Error());
       });
-      var hcursor = new Cursor(query, lcursor, rcursor, {}, { localFirst: false, throwRemoteErr: false });
+      var hcursor = createCursor(query, lcursor, rcursor, {}, { localFirst: false, throwRemoteErr: false });
       var calls = 0;
       hcursor.toArray(function (err, result) {
         should.not.exist(err);
@@ -202,7 +214,7 @@ describe('Cursor', function () {
       var rcursor = new LocalCursor(null, {}, null, function (query, callback) {
         callback(new Error());
       });
-      var hcursor = new Cursor({}, lcursor, rcursor, {}, { localFirst: false, throwRemoteErr: false });
+      var hcursor = createCursor({}, lcursor, rcursor, {}, { localFirst: false, throwRemoteErr: false });
       var calls = 0;
       hcursor.toArray(function (err, result) {
         should.not.exist(err);
@@ -223,7 +235,7 @@ describe('Cursor', function () {
       var rcursor = new LocalCursor(null, {}, null, function (query, callback) {
         callback(new Error());
       });
-      var hcursor = new Cursor({}, lcursor, rcursor, {}, { localFirst: false, throwRemoteErr: true });
+      var hcursor = createCursor({}, lcursor, rcursor, {}, { localFirst: false, throwRemoteErr: true });
       var calls = 0;
       hcursor.toArray(function (err, result) {
         should.exist(err);

@@ -22,7 +22,15 @@ class HybridCursor {
   _getCachedData: any;
   _project: Record<string, 0 | 1> | undefined;
 
-  constructor(query: any, local: any, remote: any, findOptions: any, options: any) {
+  constructor(
+    query: any,
+    local: any,
+    remote: any,
+    findOptions: any,
+    options: any,
+    private readonly findLocal: (query: any) => any,
+    private readonly findRemote: (query: any) => any
+  ) {
     this._query = query;
     this._sort = undefined;
     this._limit = undefined;
@@ -36,19 +44,21 @@ class HybridCursor {
     this._getCachedData = options.getCachedData;
   }
 
-  _toArray(callback: any): void {
+  _toArray(callback: any, query: any, sort: HybridCursor['_sort'], limit: HybridCursor['_limit'], skip: number, project: HybridCursor['_project']): void {
     var self = this;
     var localData: any[] | null = null;
     var remoteData: any[] | null = null;
     var localErr: Error | null = null;
     var remoteErr: Error | null = null;
-    const query = this._query;
     const refreshLocal = this._remote instanceof RemoteCursor && this._remote._collection._client.waitsForReadiness;
     var kuery = new Kuery(query);
-    var sort = this._sort;
-    var limit = this._limit;
-    var skip = this._skip;
-    var project = this._project;
+    const localCursor = () => {
+      const cursor = self.findLocal(query);
+      if (sort) cursor.sort(sort);
+      if (limit) cursor.limit(limit);
+      if (skip) cursor.skip(skip);
+      return cursor;
+    };
 
     if (sort) {
       kuery.sort(sort);
@@ -70,15 +80,14 @@ class HybridCursor {
       }
       remoteData = result;
       if (localData && !err && refreshLocal && self._options.cacheQueries) {
-        self._local.rewind?.();
-        self._local.toArray(localResult);
+        localCursor().toArray(localResult);
         return;
       }
       if (localData) {
         var combinedResult = kuery.find(reconcile(localData, remoteData!));
         callback(null, combinedResult);
         if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
-          self._onCacheUpdateCallback(query, skip, limit, sort, project, combinedResult, refreshLocal ? localData : undefined);
+          self._onCacheUpdateCallback(query, skip, limit, sort, project, combinedResult, refreshLocal);
         }
       }
     }
@@ -95,7 +104,7 @@ class HybridCursor {
           var combinedResult = kuery.find(reconcile(localData!, remoteData || []));
           callback(null, combinedResult);
           if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
-            self._onCacheUpdateCallback(query, skip, limit, sort, project, combinedResult, refreshLocal ? localData : undefined);
+            self._onCacheUpdateCallback(query, skip, limit, sort, project, combinedResult, refreshLocal);
           }
         }
       } else {
@@ -105,24 +114,14 @@ class HybridCursor {
       }
     }
 
-    if (sort) {
-      this._local.sort(sort);
-      this._remote.sort(sort);
-    }
-    if (limit) {
-      this._local.limit(limit);
-      this._remote.limit(limit);
-    }
-    if (skip) {
-      this._local.skip(skip);
-      this._remote.skip(skip);
-    }
-    if (project && _.isFunction(this._remote.project)) {
-      this._remote.project(project);
-    }
+    const remote = this.findRemote(query);
+    if (sort) remote.sort(sort);
+    if (limit) remote.limit(limit);
+    if (skip) remote.skip(skip);
+    if (project && _.isFunction(remote.project)) remote.project(project);
 
-    this._local.toArray(localResult);
-    this._remote.toArray(serverResult);
+    localCursor().toArray(localResult);
+    remote.toArray(serverResult);
   }
 
   toArray(callback: any): void {
@@ -142,17 +141,18 @@ class HybridCursor {
       };
     }
     timeTracker.start();
+    const { _query: query, _sort: sort, _limit: limit, _skip: skip, _project: project } = this;
     if (this._options.cacheQueries && this._getCachedData) {
-      this._getCachedData(this._query, this._skip, this._limit, this._sort, this._project, function (err: Error | null, data: any) {
+      this._getCachedData(query, skip, limit, sort, project, function (err: Error | null, data: any) {
         if (data) {
           wrappedCallback(null, data);
           return;
         }
 
-        self._toArray(wrappedCallback);
+        self._toArray(wrappedCallback, query, sort, limit, skip, project);
       });
     } else {
-      this._toArray(wrappedCallback);
+      this._toArray(wrappedCallback, query, sort, limit, skip, project);
     }
   }
 
