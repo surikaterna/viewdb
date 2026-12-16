@@ -85,12 +85,13 @@ class Observer {
   refresh(initial?: boolean): void {
     const self = this;
     this._collection._getDocuments(this._query, function (err: Error | null, result?: VDocument[]) {
+      if (err || self._cache === null) return;
       if (initial && self._options.init) {
         self._cache = result!;
         self._options.init(result!);
       } else {
         const old = self._cache;
-        self._cache = merge(
+        const next = merge(
           old,
           result!,
           _.defaults(
@@ -105,6 +106,7 @@ class Observer {
             self._options
           )
         );
+        if (self._cache !== null) self._cache = next;
       }
     });
   }
