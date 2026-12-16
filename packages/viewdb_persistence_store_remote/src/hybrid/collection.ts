@@ -9,6 +9,7 @@ class HybridCollection {
   _options: any;
   _cacheCollection: any;
   _projectedDocumentCollection: any;
+  private cacheWrites = new Map<string, { next?: () => void }>();
 
   constructor(local: any, remote: any, name: string, options: any, cacheCollection?: any, projectedDocumentCollection?: any) {
     this._local = local;
@@ -84,33 +85,42 @@ class HybridCollection {
       return;
     }
 
-    var cachedDateTime = new Date().getTime();
-    var documentIds: any[] = [];
-    const projected = !_.isEmpty(project);
-    for (const document of documents) {
-      documentIds.push(document._id);
-      if (projected) {
-        this._projectedDocumentCollection.save({ ...document, _insertedAt: cachedDateTime }, { skipVersioning: true, skipTimestamp: true });
+    const queryHash = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort, project);
+    const collection = _.isEmpty(project) ? this._local : this._projectedDocumentCollection;
+    const now = Date.now();
+    // Observer deltas mutate the source array in place; each publication must own its snapshot.
+    const rows = documents.map((document) => ({ ...document, _insertedAt: now }));
+    const resultSet = rows.map((row) => row._id);
+    const active = this.cacheWrites.get(queryHash);
+    const state = active ?? { next: undefined };
+    const next = () => {
+      const pending = state.next;
+      if (pending) {
+        state.next = undefined;
+        pending();
+      } else {
+        this.cacheWrites.delete(queryHash);
       }
-    }
-
-    var queryHash = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort, project);
-    const saveMetadata = () => {
-      this._cacheCollection.save({ _id: queryHash, createDateTime: cachedDateTime, resultSet: documentIds }, { skipVersioning: true, skipTimestamp: true });
     };
-    if (!projected && documentIds.length) {
-      this._local.find({ _id: { $in: documentIds } }).toArray((err: Error | null, rows: any[]) => {
-        if (err) return;
-        const existing = new Map(rows.map((row) => [row._id, row]));
-        for (const document of documents) {
-          const local = existing.get(document._id);
-          if (local && local.version > document.version) continue;
-          this._local.save(Object.assign({}, document, { _insertedAt: cachedDateTime }), { skipVersioning: true, skipTimestamp: true });
-        }
-        saveMetadata();
-      });
+    const saveMetadata = (err: Error | null) => {
+      if (err || state.next) {
+        next();
+        return;
+      }
+      this._cacheCollection.save({ _id: queryHash, createDateTime: now, resultSet }, { skipVersioning: true, skipTimestamp: true }, next);
+    };
+    const publish = () => {
+      if (rows.length) {
+        collection.save(rows, { skipVersioning: true, skipTimestamp: true, versionCheck: true, acceptSameVersion: true }, saveMetadata);
+      } else {
+        saveMetadata(null);
+      }
+    };
+    if (active) {
+      active.next = publish;
     } else {
-      saveMetadata();
+      this.cacheWrites.set(queryHash, state);
+      publish();
     }
   }
 
@@ -163,7 +173,7 @@ class HybridCollection {
       return;
     }
 
-    var queryHash = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort);
+    var queryHash = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort, project);
     var minimumChangeDateTime = new Date();
     minimumChangeDateTime.setMinutes(minimumChangeDateTime.getMinutes() - this._options.cacheLifeTime);
     var minTimeEpoch = minimumChangeDateTime.getTime();

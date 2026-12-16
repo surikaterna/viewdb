@@ -135,8 +135,12 @@ class Collection extends EventEmitter {
     return promise;
   }
 
-  save(docs: any, cb?: (err: Error | null, docs?: any) => void): any {
+  save(docs: any, options?: any, cb?: (err: Error | null, docs?: any) => void): any {
     var self = this;
+    if (isFunction(options)) {
+      cb = options;
+      options = undefined;
+    }
     if (!isArray(docs)) {
       docs = [docs];
     }
@@ -145,7 +149,16 @@ class Collection extends EventEmitter {
       if (!d._id) {
         operations.push({ insertOne: { document: d } });
       } else {
-        operations.push({ replaceOne: { filter: { _id: d._id }, replacement: d, upsert: true } });
+        const filter = { _id: d._id };
+        if (options?.versionCheck && typeof d.version === 'number') {
+          // Match by ID even when retaining the old document, so upsert cannot try a duplicate insert.
+          const compare = options.acceptSameVersion ? '$gt' : '$gte';
+          const keepExisting = { $and: [{ $isNumber: '$version' }, { [compare]: ['$version', d.version] }] };
+          const update = [{ $replaceWith: { $cond: [keepExisting, '$$ROOT', { $literal: d }] } }];
+          operations.push({ updateOne: { filter, update, upsert: true } });
+        } else {
+          operations.push({ replaceOne: { filter, replacement: d, upsert: true } });
+        }
       }
     });
     return this._collection

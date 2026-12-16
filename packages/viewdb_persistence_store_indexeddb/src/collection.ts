@@ -77,15 +77,26 @@ class Collection extends EventEmitter {
         }
         document.$collection = self._name;
         document.$collectionKey = self._getKey(document);
-        var request: IDBRequest = (docs as any)[op](document);
-        request.onsuccess = function () {
-          if (currentIndex < numberOfDocs) {
-            addNext();
-          }
+        const advance = () => {
+          if (currentIndex < numberOfDocs) addNext();
         };
-        request.onerror = function (event: Event) {
-          reject(new Error(String(event)));
+        const write = () => {
+          const request = op === 'put' ? docs.put(document) : docs.add(document);
+          request.onsuccess = advance;
         };
+        if (op === 'put' && options?.versionCheck && typeof document.version === 'number') {
+          const lookup = docs.get(document.$collectionKey);
+          lookup.onsuccess = () => {
+            const previous = lookup.result?.version;
+            if (typeof previous === 'number' && (options.acceptSameVersion ? previous > document.version : previous >= document.version)) {
+              advance();
+            } else {
+              write();
+            }
+          };
+        } else {
+          write();
+        }
       }
       addNext();
     }).nodeify(callback);

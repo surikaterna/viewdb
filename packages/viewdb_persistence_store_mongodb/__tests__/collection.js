@@ -69,6 +69,27 @@ describe('mongodb_persistence', () => {
           });
         });
       }));
+    it('does not replace a newer document in a version-checked upsert', async () => {
+      const store = new Store(getDb());
+      await store.open();
+      const collection = store.collection(COLLECTION_NAME);
+      await collection.save({ _id: 'a', version: 2, held: true });
+      await new Promise((resolve, reject) => {
+        collection.save(
+          [
+            { _id: 'a', version: 1, held: false },
+            { _id: 'b', version: 1 }
+          ],
+          { versionCheck: true, acceptSameVersion: true },
+          (err) => (err ? reject(err) : resolve())
+        );
+      });
+      const rows = await collection.find({}).sort({ _id: 1 }).toArray();
+      expect(rows).toEqual([
+        { _id: 'a', version: 2, held: true },
+        { _id: 'b', version: 1 }
+      ]);
+    });
     it('#update documents already existing', () =>
       new Promise((resolve, reject) => {
         var store = new Store(getDb());

@@ -22,6 +22,7 @@ class Collection extends EventEmitter implements CollectionLike {
   _write(op: string, documents: VDocument | VDocument[], options: Record<string, any> | Callback<VDocument[]>, callback?: Callback<VDocument[]>): void {
     if (_.isFunction(options)) {
       callback = options as Callback<VDocument[]>;
+      options = {};
     }
     const docs: VDocument[] = _.isArray(documents) ? documents : [documents];
     for (let i = 0; i < docs.length; i++) {
@@ -39,6 +40,10 @@ class Collection extends EventEmitter implements CollectionLike {
       if (idx === -1) {
         this._documents.push(document as VDocument);
       } else {
+        const current = this._documents[idx];
+        if (options?.versionCheck && typeof current.version === 'number' && typeof document.version === 'number') {
+          if (options.acceptSameVersion ? current.version > document.version : current.version >= document.version) continue;
+        }
         this._documents[idx] = document as VDocument;
       }
     }

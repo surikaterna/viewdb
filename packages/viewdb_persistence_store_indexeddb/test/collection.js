@@ -70,6 +70,28 @@ describe('Collection', function () {
       });
     }));
 
+  it('preserves a newer local write queued before a stale cache write', async () => {
+    await store.open();
+    const collection = store.collection('dollhouse');
+    await collection.save({ _id: 'a', version: 1, held: false });
+    const edit = collection.save({ _id: 'a', version: 2, held: true });
+    const cache = collection.save(
+      [
+        { _id: 'a', version: 1, held: false },
+        { _id: 'b', version: 1 }
+      ],
+      {
+        versionCheck: true,
+        acceptSameVersion: true
+      }
+    );
+    await Promise.all([edit, cache]);
+    const rows = await new Promise((resolve, reject) => {
+      collection.find({}).toArray((err, docs) => (err ? reject(err) : resolve(docs)));
+    });
+    expect(rows).toEqual([expect.objectContaining({ _id: 'a', version: 2, held: true }), expect.objectContaining({ _id: 'b', version: 1 })]);
+  });
+
   it('#update documents already existing', () =>
     new Promise((resolve, reject) => {
       store.open().then(function () {

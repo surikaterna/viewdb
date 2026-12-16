@@ -4,6 +4,44 @@ var should = require('should');
 var Cursor = require('viewdb').Cursor;
 
 describe('Store', function () {
+  it('caches the latest empty snapshot when row persistence is still pending', async () => {
+    const local = new LocalStore();
+    const rows = local.collection('alfa');
+    const originalSave = rows.save.bind(rows);
+    let completeSave;
+    vi.spyOn(rows, 'save').mockImplementation((docs, options, done) => {
+      completeSave = () => originalSave(docs, options, done);
+    });
+    let observerOptions;
+    const remote = {
+      collection: () => ({
+        find: () => ({
+          observe: (options) => {
+            observerOptions = options;
+            return { stop() {} };
+          }
+        })
+      })
+    };
+    const collection = new Store(local, remote, { cacheQueries: true, throttleObserveRefresh: 0 }).collection('alfa');
+    const observer = collection.find({}).observe({});
+    try {
+      await vi.waitFor(() => expect(observerOptions).toBeDefined());
+      const a = { _id: 'a', version: 1 };
+      const b = { _id: 'b', version: 1 };
+      observerOptions.init([a, b]);
+      observerOptions.removed(a, 0);
+      observerOptions.removed(b, 0);
+      completeSave();
+      const result = await new Promise((resolve, reject) => {
+        collection.find({}).toArray((err, docs) => (err ? reject(err) : resolve(docs)));
+      });
+      expect(result).toEqual([]);
+    } finally {
+      observer.stop();
+    }
+  });
+
   it('does not persist fallback rows after an interrupted read', async () => {
     const local = new LocalStore();
     local.collection('alfa').insert({ _id: 'a', held: false });
