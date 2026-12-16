@@ -70,7 +70,7 @@ class HybridCursor {
       if (localData) {
         var combinedResult = kuery.find(reconcile(localData, remoteData!));
         callback(null, combinedResult);
-        if (_.isFunction(self._onCacheUpdateCallback)) {
+        if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
           self._onCacheUpdateCallback(self._query, skip, limit, sort, project, combinedResult);
         }
       }
@@ -87,7 +87,7 @@ class HybridCursor {
         if (!(remoteErr && self._options.throwRemoteErr)) {
           var combinedResult = kuery.find(reconcile(localData!, remoteData || []));
           callback(null, combinedResult);
-          if (_.isFunction(self._onCacheUpdateCallback)) {
+          if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
             self._onCacheUpdateCallback(self._query, skip, limit, sort, project, combinedResult);
           }
         }
@@ -170,7 +170,10 @@ class HybridCursor {
     return this;
   }
 
+  private releaseCacheRetention?: () => void;
+
   updateQuery(query: any): void {
+    this.releaseCacheRetention?.();
     this._local._query.query = query;
     this._remote._query.query = query;
     this._query = query;
@@ -288,14 +291,26 @@ class HybridCursor {
     }
 
     var modifiedOptions = options;
-    if (this._options.cacheQueries) {
-      modifiedOptions = Object.assign({}, options, {
-        cacheCallback: this._onObserverCacheUpdate.bind(this),
-        getCache: this._getObserverData.bind(this),
-        retainCache: this._options.createCacheRetention(this._query, this._skip, this._limit, this._sort, this._project)
-      });
-    }
+    if (!this._options.cacheQueries) return new Observe(this._local, this._remote, this._options, modifiedOptions);
 
+    let retain = this._options.createCacheRetention(this._query, this._skip, this._limit, this._sort, this._project);
+    this.releaseCacheRetention = () => {
+      retain?.();
+      retain = undefined;
+    };
+    modifiedOptions = Object.assign({}, options, {
+      cacheCallback: this._onObserverCacheUpdate.bind(this),
+      getCache: this._getObserverData.bind(this),
+      retainCache: (rows?: any[]) => {
+        if (rows) {
+          retain ??= this._options.createCacheRetention(this._query, this._skip, this._limit, this._sort, this._project);
+          retain(rows);
+        } else {
+          retain?.();
+          this.releaseCacheRetention = undefined;
+        }
+      }
+    });
     return new Observe(this._local, this._remote, this._options, modifiedOptions);
   }
 

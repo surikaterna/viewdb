@@ -80,28 +80,38 @@ class HybridCollection {
     project: Record<string, 0 | 1> | undefined,
     documents: any[]
   ): void {
-    var self = this;
-
     if (!this._options.cacheQueries) {
       return;
     }
 
     var cachedDateTime = new Date().getTime();
     var documentIds: any[] = [];
-    _.forEach(documents, function (document: any) {
+    const projected = !_.isEmpty(project);
+    for (const document of documents) {
       documentIds.push(document._id);
-
-      var isProjected = !_.isEmpty(project);
-      var collection = self._local;
-      if (isProjected) {
-        collection = self._projectedDocumentCollection;
+      if (projected) {
+        this._projectedDocumentCollection.save({ ...document, _insertedAt: cachedDateTime }, { skipVersioning: true, skipTimestamp: true });
       }
+    }
 
-      collection.save(Object.assign({}, document, { _insertedAt: cachedDateTime }), { skipVersioning: true, skipTimestamp: true });
-    });
-
-    var queryHash = cacheUtils.generateQueryHash(query, self._name, skip, limit, sort, project);
-    this._cacheCollection.save({ _id: queryHash, createDateTime: cachedDateTime, resultSet: documentIds }, { skipVersioning: true, skipTimestamp: true });
+    var queryHash = cacheUtils.generateQueryHash(query, this._name, skip, limit, sort, project);
+    const saveMetadata = () => {
+      this._cacheCollection.save({ _id: queryHash, createDateTime: cachedDateTime, resultSet: documentIds }, { skipVersioning: true, skipTimestamp: true });
+    };
+    if (!projected && documentIds.length) {
+      this._local.find({ _id: { $in: documentIds } }).toArray((err: Error | null, rows: any[]) => {
+        if (err) return;
+        const existing = new Map(rows.map((row) => [row._id, row]));
+        for (const document of documents) {
+          const local = existing.get(document._id);
+          if (local && local.version > document.version) continue;
+          this._local.save(Object.assign({}, document, { _insertedAt: cachedDateTime }), { skipVersioning: true, skipTimestamp: true });
+        }
+        saveMetadata();
+      });
+    } else {
+      saveMetadata();
+    }
   }
 
   _getCachedData(

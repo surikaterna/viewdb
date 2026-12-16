@@ -4,6 +4,62 @@ var should = require('should');
 var Cursor = require('viewdb').Cursor;
 
 describe('Store', function () {
+  it('does not persist fallback rows after an interrupted read', async () => {
+    const local = new LocalStore();
+    local.collection('alfa').insert({ _id: 'a', held: false });
+    let fail;
+    const remote = {
+      collection: () => ({
+        find: () => ({
+          toArray: (done) => {
+            fail = done;
+          }
+        })
+      })
+    };
+    const collection = new Store(local, remote, { cacheQueries: true }).collection('alfa');
+    await new Promise((resolve) => collection.find({}).toArray(resolve));
+    collection.save({ _id: 'a', held: true });
+    fail(new Error('interrupted'));
+    const rows = await new Promise((resolve) =>
+      local
+        .collection('alfa')
+        .find({})
+        .toArray((_err, result) => resolve(result))
+    );
+    expect(rows).toEqual([{ _id: 'a', held: true }]);
+    expect(
+      await new Promise((resolve) => collection._getCachedData({}, 0, undefined, undefined, undefined, (_err, result) => resolve(result)))
+    ).toBeUndefined();
+  });
+
+  it('expires the old cached query after updateQuery and retains the replacement', async () => {
+    vi.useFakeTimers();
+    try {
+      const local = new LocalStore();
+      const remote = new LocalStore();
+      remote.collection('alfa').insert({ _id: 'b' });
+      const collection = new Store(local, remote, { cacheQueries: true }).collection('alfa');
+      const a = { _id: 'a' };
+      const b = { _id: 'b' };
+      collection._cacheQuery(a, 0, undefined, undefined, undefined, []);
+      const cursor = collection.find(a);
+      let observer;
+      await new Promise((resolve) => {
+        observer = cursor.observe({ init: resolve });
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      cursor.updateQuery(b);
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
+      const readCache = (query) =>
+        new Promise((resolve) => collection._getCachedData(query, 0, undefined, undefined, undefined, (_err, rows) => resolve(rows)));
+      expect(await readCache(a)).toBeUndefined();
+      expect(await readCache(b)).toEqual([expect.objectContaining({ _id: 'b' })]);
+      observer.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('retains an observed cached query without overwriting offline edits', async () => {
     vi.useFakeTimers();
     try {
@@ -11,14 +67,16 @@ describe('Store', function () {
       const remote = { collection: () => ({ find: () => ({ observe: () => ({ stop() {} }) }) }) };
       const store = new Store(local, remote, { cacheQueries: true, cacheLifeTime: 2 });
       const collection = store.collection('alfa');
-      collection._cacheQuery({}, 0, undefined, undefined, undefined, [{ _id: 'a', held: false }]);
+      collection._cacheQuery({}, 0, undefined, undefined, undefined, [{ _id: 'a', held: false, version: 1 }]);
+      await vi.advanceTimersByTimeAsync(0);
       const readCache = () => new Promise((resolve) => collection._getCachedData({}, 0, undefined, undefined, undefined, (_err, rows) => resolve(rows)));
       let observer;
       await new Promise((resolve) => {
         observer = collection.find({}).observe({ init: resolve });
       });
       const [cached] = await readCache();
-      collection.save({ ...cached, held: true });
+      collection.save({ ...cached, held: true, version: 2 });
+      collection._cacheQuery({}, 0, undefined, undefined, undefined, [{ _id: 'a', held: false, version: 1 }]);
       await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
       expect(await readCache()).toEqual([expect.objectContaining({ _id: 'a', held: true })]);
       observer.stop();
