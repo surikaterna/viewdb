@@ -123,6 +123,74 @@ it('replays old observers and releases queued reads and new observers once when 
   expect(interruptedRead).toHaveBeenCalledTimes(1);
 });
 
+it('recovers a replayed observer after a failed snapshot read without restarting the shared observer', async (t) => {
+  const { connect, socket, database, remote } = await setup(t);
+  const { peer } = await connect();
+  new ViewDbSocketServer(database, peer);
+  const otherSocket = io(socket.io.uri, { forceNew: true, reconnection: false, transports: ['websocket'] });
+  t.onTestFinished(() => otherSocket.disconnect());
+  const [otherPeer] = await once(peer.nsp, 'connection');
+  new ViewDbSocketServer(database, otherPeer);
+  const otherTransport = new SocketClient(otherSocket);
+  const otherRemote = new ViewDb(new Client(otherTransport));
+  const standbyInit = vi.fn();
+  const standbyChanged = vi.fn();
+  otherRemote.collection('sailings').find({}).observe({ init: standbyInit, changed: standbyChanged });
+  const initial = { _id: 'sailing', held: false };
+  const held = { ...initial, held: true };
+  await vi.waitFor(() => expect(standbyInit).toHaveBeenCalledExactlyOnceWith([initial]));
+
+  const snapshot = vi.fn();
+  const changed = vi.fn();
+  const observer = remote.collection('sailings').find({}).observe({ init: snapshot, changed });
+  t.onTestFinished(() => observer.stop());
+  await vi.waitFor(() => expect(snapshot).toHaveBeenCalledExactlyOnceWith([initial]));
+  const disconnected = once(peer, 'disconnect');
+  socket.disconnect();
+  await disconnected;
+  const collection = database.collection('sailings');
+  collection.save(held);
+  await vi.waitFor(() => expect(standbyChanged).toHaveBeenCalledExactlyOnceWith(initial, held, 0));
+
+  const read = vi.spyOn(collection, '_getDocuments').mockImplementationOnce((_query, done) => done(new Error('snapshot read interrupted')));
+  const replacement = await connect();
+  new ViewDbSocketServer(database, replacement.peer);
+  await vi.waitFor(() => expect(snapshot).toHaveBeenLastCalledWith([held]));
+  expect(snapshot).toHaveBeenCalledTimes(2);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(replacement.requests.filter(({ p }) => p.observe)).toHaveLength(1);
+  expect(standbyInit).toHaveBeenCalledTimes(1);
+  expect(database._getObserverStats()).toMatchObject({ sharedObserverCount: 1, totalConsumerCount: 2 });
+  collection.save(initial);
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(held, initial, 0));
+});
+
+it('cancels a legacy registration that was stopped while disconnected', async (t) => {
+  const { connect, barrier, socket, database } = await setup(t);
+  const { peer } = await connect();
+  const legacyTransport = new SocketClient(socket);
+  t.onTestFinished(() => legacyTransport.close());
+  const legacy = new ViewDb(new Client(legacyTransport));
+  const disconnected = once(peer, 'disconnect');
+  socket.disconnect();
+  await disconnected;
+
+  const initial = vi.fn();
+  const abandoned = legacy.collection('sailings').find({}).observe({ init: initial });
+  abandoned.stop();
+  const registering = [];
+  peer.nsp.once('connection', (replacement) => {
+    new ViewDbSocketServer(database, replacement, (_collection, query, done) => registering.push(() => done(query)));
+  });
+  await connect();
+  await barrier();
+  expect(registering).toHaveLength(1);
+  registering[0]();
+  await barrier();
+  expect(database._getObserverStats()).toMatchObject({ sharedObserverCount: 0, totalConsumerCount: 0 });
+  expect(initial).not.toHaveBeenCalled();
+});
+
 it('fails queued reads on readiness timeout and recovers active observers when the handler arrives late', async (t) => {
   const { connect, barrier, database, remote, states } = await setup(t, 250);
   const first = await connect();

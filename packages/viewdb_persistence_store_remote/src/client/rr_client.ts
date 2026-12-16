@@ -112,7 +112,8 @@ class Client {
   }
 
   private stopOnServer(socket: VdbSocket, request: Request): void {
-    if (!request.sent || socket.connected === false || !request.payload.observe || !request.payload.id) return;
+    if (!request.sent || (this.waitsForReadiness && !socket.connected) || !request.payload.observe || !request.payload.id) return;
+    // Legacy Socket.IO clients buffer both the registration and its cancellation.
     socket.emit('/vdb/request', { i: nextRequestId++, p: { 'observe.stop': { h: request.payload.id } } });
   }
 

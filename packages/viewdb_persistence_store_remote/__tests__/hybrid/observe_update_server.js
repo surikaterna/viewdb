@@ -126,6 +126,33 @@ describe('Observe-Update Remote', function () {
     viewdb._getObserverStats().totalConsumerCount.should.equal(1);
   });
 
+  it.each(['stop', 'disconnect'])('cancels retries for a failed shared snapshot on %s', (end) => {
+    vi.useFakeTimers();
+    const viewdb = new ViewDb();
+    const collection = viewdb.collection('dollhouse');
+    const socket = createSocket();
+    const joiningSocket = createSocket();
+    const requestEvent = '/vdb/request';
+    new ViewDbSocketServer(viewdb, socket);
+    new ViewDbSocketServer(viewdb, joiningSocket);
+    const query = { _id: 'same' };
+    socket.trigger(requestEvent, observeRequest(1, 'active', query));
+    const read = vi.spyOn(collection, '_getDocuments').mockImplementation((_query, done) => done(new Error('snapshot read interrupted')));
+    try {
+      joiningSocket.trigger(requestEvent, observeRequest(2, 'joining', query));
+      expect(read).toHaveBeenCalledTimes(1);
+      if (end === 'disconnect') joiningSocket.trigger('disconnect');
+      else joiningSocket.trigger(requestEvent, { i: 3, p: { 'observe.stop': { h: 'joining' } } });
+      vi.runOnlyPendingTimers();
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(viewdb._getObserverStats().totalConsumerCount).toBe(1);
+      expect(joiningSocket.emittedResponses).toEqual([{ i: 2, p: { handle: 'joining' } }]);
+    } finally {
+      socket.trigger('disconnect');
+      vi.useRealTimers();
+    }
+  });
+
   it('#server stop before async observe decorator registration prevents late observe', () => {
     var decoratorCallback;
     var stoppedHandles = [];
