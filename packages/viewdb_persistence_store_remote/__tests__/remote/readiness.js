@@ -195,7 +195,7 @@ it('does not release requests when Socket.IO recovers an old readiness notificat
   expect(replacement.requests).toHaveLength(2);
 });
 
-it('replays without disturbing a connected peer observing the same query', async (t) => {
+it('initializes a replaying observer with one snapshot read while its shared peer receives writes', async (t) => {
   const { connect, socket, database, remote } = await setup(t);
   const { peer } = await connect();
   new ViewDbSocketServer(database, peer);
@@ -238,15 +238,18 @@ it('replays without disturbing a connected peer observing the same query', async
   const finishSnapshot = await captured.promise;
   collection.save(initial);
   await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(held, initial, 0));
+  collection.save(held);
+  await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(initial, held, 0));
   finishSnapshot();
   await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(2));
-  expect(snapshot).toHaveBeenLastCalledWith([initial]);
+  expect(snapshot).toHaveBeenLastCalledWith([held]);
+  expect(findSpy).toHaveBeenCalledTimes(1);
   expect(replacement.requests.filter(({ p }) => p.observe)).toHaveLength(1);
   expect(standbyInit).toHaveBeenCalledTimes(1);
   expect(database._getObserverStats()).toMatchObject({ sharedObserverCount: 1, totalConsumerCount: 2 });
-  collection.save(held);
-  await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(initial, held, 0));
-  await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(initial, held, 0));
+  collection.save(initial);
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(held, initial, 0));
+  await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(held, initial, 0));
 });
 
 it('cancels a legacy registration that was stopped while disconnected', async (t) => {

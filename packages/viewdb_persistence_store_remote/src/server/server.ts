@@ -24,7 +24,6 @@ interface ConsumerCallbacks {
 
 interface SharedObserver {
   initialized: boolean;
-  revision: number;
   handle: { stop: () => void; getStats?: () => { evalCount: number; matchCount: number; rawChangedCount: number; emittedChangedCount: number } } | null;
   consumers: Map<string, ConsumerCallbacks>;
 }
@@ -41,7 +40,6 @@ function observeKey(collection: string, query: any, sort?: any, limit?: any, ski
 }
 
 function broadcastChange(shared: SharedObserver, event: 'a' | 'r' | 'c' | 'm', value: object): void {
-  shared.revision++;
   const change = { [event]: value };
   shared.consumers.forEach((entry) => {
     if (entry.ready && entry.events[event]) sendChange(entry.socket, change, entry.request);
@@ -294,16 +292,9 @@ class ViewDbSocketServer {
                 if (effectiveLimit !== undefined) initCursor.limit(effectiveLimit);
                 if (_.isNumber(request.p.skip)) initCursor.skip(request.p.skip);
                 if (request.p.project && initCursor.project) initCursor.project(request.p.project);
-                const revision = shared.revision;
                 initCursor.toArray((err: Error | null, result: unknown) => {
                   initCursor.close(function (_err: Error | null) {});
                   if (!isCurrent()) return;
-                  if (revision !== shared.revision) {
-                    // Deltas emitted during the read were not delivered to this consumer.
-                    // Re-read instead of pairing an older snapshot with newer delta indices.
-                    queueMicrotask(snapshot);
-                    return;
-                  }
                   if (!err && result) sendChange(socket, { i: { r: result } }, request);
                   consumer.ready = true;
                 });
@@ -318,8 +309,7 @@ class ViewDbSocketServer {
             var newShared: SharedObserver = {
               handle: null,
               consumers: new Map(),
-              initialized: false,
-              revision: 0
+              initialized: false
             };
             newShared.consumers.set(consumerId, consumer);
             registry.set(key, newShared);
@@ -343,7 +333,6 @@ class ViewDbSocketServer {
 
             var observeOptions: any = {
               init: function (result: unknown) {
-                newShared.revision++;
                 newShared.initialized = true;
                 const initialize = () => {
                   if (newShared.consumers.get(consumerId) === consumer) {
