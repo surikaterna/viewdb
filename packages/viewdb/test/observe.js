@@ -3,7 +3,7 @@ var ViewDb = require('..');
 var _ = require('lodash');
 
 describe('Observe', () => {
-  it('keeps the previous snapshot on a failed refresh and ignores reads completed after stop', () => {
+  it('initializes after a failed first read, preserves the snapshot on refresh failure, and ignores reads after stop', () => {
     const collection = new EventEmitter();
     const reads = [];
     collection._getDocuments = (_query, done) => {
@@ -11,9 +11,12 @@ describe('Observe', () => {
     };
     const init = vi.fn();
     const changed = vi.fn();
-    const handle = new ViewDb.Observer({ query: {} }, {}, collection, { init, changed });
+    const handle = new ViewDb.Observer({ query: { _id: 'sailing' } }, {}, collection, { init, changed });
     const original = { _id: 'sailing', held: false };
     const updated = { ...original, held: true };
+    reads.shift()(new Error('initial read failed'));
+    expect(init).not.toHaveBeenCalled();
+    collection.emit('change', [{ _id: 'unrelated' }]);
     reads.shift()(null, [original]);
     expect(init).toHaveBeenCalledExactlyOnceWith([original]);
 
@@ -32,6 +35,7 @@ describe('Observe', () => {
     reads.shift()(null, [updated]);
     expect(changed).toHaveBeenCalledTimes(2);
     expect(changed).toHaveBeenLastCalledWith(updated, original, 0);
+    expect(init).toHaveBeenCalledTimes(1);
   });
 
   it('#observe with insert', () =>
