@@ -23,6 +23,8 @@ class Client {
   private requests = new Map<number, Request>();
   private state: VdbReadinessState = 'disconnected';
   private timer?: ReturnType<typeof setTimeout>;
+  private attempt?: object;
+  private generation?: string;
 
   constructor(
     socket?: VdbSocket,
@@ -35,10 +37,14 @@ class Client {
     return !!this.options.readiness;
   }
 
+  get readinessPending(): boolean {
+    return this.waitsForReadiness && this.state !== 'ready';
+  }
+
   connect(socket: VdbSocket): void {
     if (this.socket === socket) return;
-    if (this.waitsForReadiness && (typeof socket.connected !== 'boolean' || !socket.off)) {
-      throw new Error('ViewDB readiness requires a socket with connection lifecycle support');
+    if (this.waitsForReadiness && (typeof socket.connected !== 'boolean' || !socket.off || !socket.timeout)) {
+      throw new Error('ViewDB readiness requires a socket with lifecycle and timed acknowledgment support');
     }
     this.close();
     this.socket = socket;
@@ -48,7 +54,7 @@ class Client {
     this.removeResponseListener = () => socket.off?.('/vdb/response', receive);
     socket.on('/vdb/response', receive);
     if (!this.waitsForReadiness) return;
-    socket.on('/vdb/ready', this.onReady);
+    socket.on('/vdb/ready', this.probeReadiness);
     socket.on('connect', this.onConnect);
     socket.on('disconnect', this.onDisconnect);
     if (socket.connected) this.onConnect();
@@ -63,7 +69,7 @@ class Client {
     this.removeResponseListener?.();
     this.removeResponseListener = undefined;
     if (this.waitsForReadiness) {
-      socket.off?.('/vdb/ready', this.onReady);
+      socket.off?.('/vdb/ready', this.probeReadiness);
       socket.off?.('connect', this.onConnect);
       socket.off?.('disconnect', this.onDisconnect);
     }
@@ -73,6 +79,8 @@ class Client {
       else this.fail(request, new Error('ViewDB client closed'));
     });
     this.requests.clear();
+    this.attempt = undefined;
+    this.generation = undefined;
     this.setState('disconnected');
   }
 
@@ -81,7 +89,7 @@ class Client {
     if (payload['observe.stop'] && !this.socket) return -1;
     if (this.waitsForReadiness && payload['observe.stop']) {
       const id = nextRequestId(this.socket!);
-      if (this.state === 'ready' && this.socket?.connected) this.emit(this.socket, '/vdb/request', { i: id, p: payload });
+      if (this.generation && this.socket?.connected) this.emitRequest(this.socket, id, payload);
       return id;
     }
     return this.enqueue(payload, callback, persistent).id;
@@ -119,32 +127,19 @@ class Client {
 
   private send(request: Request): void {
     request.sent = true;
-    if (!this.emit(this.socket!, '/vdb/request', { i: request.id, p: request.payload })) {
-      request.sent = false;
-    } else if (!request.callback) {
-      this.requests.delete(request.id);
-    }
+    this.emitRequest(this.socket!, request.id, request.payload);
+    if (!request.callback) this.requests.delete(request.id);
   }
 
-  private emit(socket: VdbSocket, event: string, payload: object): boolean {
-    socket.emit(event, payload);
-    const buffer = this.waitsForReadiness ? socket.sendBuffer : undefined;
-    if (buffer) {
-      const data = buffer[buffer.length - 1]?.data;
-      if (data?.[0] === event && data[1] === payload) {
-        // Socket.IO can buffer even volatile emits after heartbeat expiry but before
-        // disconnect. Remove only our packet: the buffer flushes before `connect`.
-        buffer.pop();
-        return false;
-      }
-    }
-    return true;
+  private emitRequest(socket: VdbSocket, id: number, payload: object): void {
+    const generation = this.generation;
+    socket.emit('/vdb/request', generation ? { i: id, p: payload, generation } : { i: id, p: payload });
   }
 
   private stopOnServer(socket: VdbSocket, request: Request): void {
     if (!request.sent || (this.waitsForReadiness && !socket.connected) || !request.payload.observe || !request.payload.id) return;
     // Legacy Socket.IO clients buffer both the registration and its cancellation.
-    this.emit(socket, '/vdb/request', { i: nextRequestId(socket), p: { 'observe.stop': { h: request.payload.id } } });
+    this.emitRequest(socket, nextRequestId(socket), { 'observe.stop': { h: request.payload.id } });
   }
 
   private onResponse(response: { i: number; p?: unknown; e?: string }): void {
@@ -161,42 +156,56 @@ class Client {
 
   private onConnect = (): void => {
     if (this.state !== 'disconnected') return;
-    const socket = this.socket!;
-    const timeoutMs = this.options.readiness?.timeoutMs ?? 15_000;
-    this.timer = setTimeout(() => {
-      this.requests.forEach((request) => {
-        if (!request.subscription) this.fail(request, new Error('Timed out waiting for ViewDB readiness'));
-      });
-      this.setState('failed');
-    }, timeoutMs);
+    this.attempt = {};
+    this.timer = setTimeout(() => this.failReadiness('Timed out waiting for ViewDB readiness'), this.readinessTimeout);
     this.setState('waiting');
-    // Ask after the current turn, so synchronous app listeners can restore context first.
-    queueMicrotask(() => {
-      if (this.socket === socket && socket.connected && this.state === 'waiting') this.emit(socket, '/vdb/ready/request', {});
+    this.probeReadiness();
+  };
+
+  private get readinessTimeout(): number {
+    return this.options.readiness?.timeoutMs ?? 15_000;
+  }
+
+  // Socket.IO may recover an old notification. It can prompt a probe, but only
+  // a direct acknowledgment for the current attempt can release requests.
+  private probeReadiness = (): void => {
+    const { socket, attempt } = this;
+    if (!socket?.connected || !attempt || this.generation) return;
+    socket.timeout!(this.readinessTimeout).emit('/vdb/ready/request', (err: Error | null, reply: unknown) => {
+      if (err || this.attempt !== attempt || !socket.connected || this.generation || !reply || typeof reply !== 'object') return;
+      if ('error' in reply && typeof reply.error === 'string') {
+        clearTimeout(this.timer);
+        this.failReadiness(reply.error);
+        return;
+      }
+      if (!('generation' in reply) || typeof reply.generation !== 'string' || !reply.generation) return;
+      clearTimeout(this.timer);
+      this.generation = reply.generation;
+      this.state = 'ready';
+      this.requests.forEach((request) => {
+        if (this.attempt === attempt && socket.connected && !request.sent) this.send(request);
+      });
+      if (this.attempt === attempt) this.options.readiness?.onStateChange?.('ready');
     });
   };
 
-  private onReady = (): void => {
-    const socket = this.socket;
-    queueMicrotask(() => {
-      if (this.socket !== socket || !socket?.connected || (this.state !== 'waiting' && this.state !== 'failed')) return;
-      clearTimeout(this.timer);
-      this.state = 'ready';
-      this.requests.forEach((request) => {
-        if (this.state === 'ready' && this.socket === socket && socket.connected && !request.sent) this.send(request);
-      });
-      if (this.state === 'ready' && this.socket === socket) this.options.readiness?.onStateChange?.('ready');
+  private failReadiness(message: string): void {
+    const error = new Error(message);
+    this.requests.forEach((request) => {
+      if (!request.subscription) this.fail(request, error);
     });
-  };
+    this.setState('failed');
+  }
 
   private onDisconnect = (): void => {
     clearTimeout(this.timer);
+    this.attempt = undefined;
+    this.generation = undefined;
     for (const request of Array.from(this.requests.values())) {
       if (!request.sent) continue;
       if (request.subscription) {
         this.requests.delete(request.id);
         request.id = nextRequestId(this.socket!);
-        if (request.payload.observe) request.payload = { ...request.payload, replay: true };
         request.sent = false;
         this.requests.set(request.id, request);
       } else {

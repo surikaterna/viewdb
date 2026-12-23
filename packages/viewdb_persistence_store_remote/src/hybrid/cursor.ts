@@ -4,6 +4,7 @@ import reconcile = require('./reconcile');
 import _ = require('lodash');
 import TimeTracker = require('./timeTracker');
 import RemoteCursor = require('../client/cursor');
+import SocketClient = require('../client/rr_client');
 import { LoggerFactory } from 'slf';
 
 var LOG = LoggerFactory.getLogger('viewdb:remote:hybrid-cursor');
@@ -47,6 +48,9 @@ class HybridCursor {
     var limit = this._limit;
     var skip = this._skip;
     var project = this._project;
+    const transport = this._options.cacheQueries && this._remote instanceof RemoteCursor && this._remote._collection._client;
+    const socketClient = transport instanceof SocketClient ? transport : undefined;
+    let cacheable = !socketClient?.readinessPending;
 
     if (sort) {
       kuery.sort(sort);
@@ -58,6 +62,14 @@ class HybridCursor {
       kuery.skip(skip);
     }
 
+    function deliver() {
+      var combinedResult = kuery.find(reconcile(localData!, remoteData || []));
+      callback(null, combinedResult);
+      if (cacheable && !remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
+        self._onCacheUpdateCallback(self._query, skip, limit, sort, project, combinedResult);
+      }
+    }
+
     function serverResult(err: Error | null, result: any) {
       if (err) {
         remoteErr = err;
@@ -67,13 +79,7 @@ class HybridCursor {
         }
       }
       remoteData = result;
-      if (localData) {
-        var combinedResult = kuery.find(reconcile(localData, remoteData!));
-        callback(null, combinedResult);
-        if (_.isFunction(self._onCacheUpdateCallback)) {
-          self._onCacheUpdateCallback(self._query, skip, limit, sort, project, combinedResult);
-        }
-      }
+      if (localData) deliver();
     }
 
     function localResult(err: Error | null, result: any) {
@@ -84,13 +90,7 @@ class HybridCursor {
 
       localData = result;
       if (remoteData || remoteErr) {
-        if (!(remoteErr && self._options.throwRemoteErr)) {
-          var combinedResult = kuery.find(reconcile(localData!, remoteData || []));
-          callback(null, combinedResult);
-          if (_.isFunction(self._onCacheUpdateCallback)) {
-            self._onCacheUpdateCallback(self._query, skip, limit, sort, project, combinedResult);
-          }
-        }
+        if (!(remoteErr && self._options.throwRemoteErr)) deliver();
       } else {
         if (self._options.localFirst) {
           callback(err, localData);
@@ -115,6 +115,9 @@ class HybridCursor {
     }
 
     this._local.toArray(localResult);
+    // A read queued for readiness may reconcile against a pre-reconnect local
+    // snapshot. Return the result, but don't write that snapshot back over local edits.
+    cacheable = cacheable && !socketClient?.readinessPending;
     this._remote.toArray(serverResult);
   }
 

@@ -5,7 +5,7 @@ const { io } = require('socket.io-client');
 const ViewDb = require('viewdb');
 const { Client, Server: ViewDbSocketServer, SocketClient } = require('../..');
 
-it('keeps heartbeat-expired requests off the wire until the replacement server is ready', async (t) => {
+it('does not dispatch heartbeat-expired requests on a replacement connection', async (t) => {
   const http = createServer();
   const server = new Server(http);
   http.listen(0, '127.0.0.1');
@@ -30,19 +30,18 @@ it('keeps heartbeat-expired requests off the wire until the replacement server i
     const connected = once(socket, 'connect');
     socket.connect();
     const [peer] = await accepted;
-    const requests = [];
     const appMessages = [];
-    peer.on('/vdb/request', ({ p }) => requests.push(p));
     peer.on('app message', (value) => appMessages.push(value));
     peer.on('barrier', (reply) => reply());
     await connected;
-    return { peer, requests, appMessages };
+    return { peer, appMessages };
   }
 
   const first = await connect();
   const ready = once(states, 'ready');
   new ViewDbSocketServer(database, first.peer);
   await ready;
+  const { generation } = await socket.timeout(1000).emitWithAck('/vdb/ready/request');
 
   const stoppedSnapshot = vi.fn();
   const snapshot = vi.fn();
@@ -64,22 +63,21 @@ it('keeps heartbeat-expired requests off the wire until the replacement server i
   const [reason] = await disconnected;
   expect(reason).toBe('ping timeout');
 
+  const handled = vi.fn((_collection, query, done) => done(query));
+  const context = Promise.withResolvers();
+  server.once('connection', (peer) => new ViewDbSocketServer(database, peer, handled, undefined, undefined, undefined, context.promise));
   const replacement = await connect();
   await socket.timeout(1000).emitWithAck('barrier');
-  expect(replacement.requests).toEqual([]);
+  expect(handled).not.toHaveBeenCalled();
   expect(replacement.appMessages).toEqual(['preserve me']);
-  expect(read).not.toHaveBeenCalled();
+  expect(read).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'ViewDB connection interrupted' }));
+  expect(snapshot).not.toHaveBeenCalled();
 
-  new ViewDbSocketServer(database, replacement.peer);
-  await vi.waitFor(() => {
-    expect(snapshot).toHaveBeenCalledExactlyOnceWith([sailing]);
-    expect(read).toHaveBeenCalledExactlyOnceWith(null, [sailing]);
-  });
+  context.resolve();
+  await vi.waitFor(() => expect(snapshot).toHaveBeenCalledExactlyOnceWith([sailing]));
   await socket.timeout(1000).emitWithAck('barrier');
-  expect(replacement.requests).toEqual([
-    expect.objectContaining({ observe: {} }),
-    expect.objectContaining({ find: {} }),
-    { collection: 'sailings', count: {} }
-  ]);
+  socket.emit('/vdb/request', { i: 1, generation, p: { collection: 'sailings', find: { _id: 'obsolete' } } });
+  await socket.timeout(1000).emitWithAck('barrier');
+  expect(handled).toHaveBeenCalledExactlyOnceWith('sailings', {}, expect.any(Function));
   expect(stoppedSnapshot).not.toHaveBeenCalled();
 });

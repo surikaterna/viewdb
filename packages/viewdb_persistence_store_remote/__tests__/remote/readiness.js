@@ -3,14 +3,14 @@ const { createServer } = require('node:http');
 const { Server } = require('socket.io');
 const { io } = require('socket.io-client');
 const ViewDb = require('viewdb');
-const { Client, Server: ViewDbSocketServer, SocketClient } = require('../..');
+const { Client, Hybrid, Server: ViewDbSocketServer, SocketClient } = require('../..');
 
 const readyEvent = '/vdb/ready';
 const requestEvent = '/vdb/request';
 
-async function setup(t, timeoutMs = 2000, restoreContext = true) {
+async function setup(t, timeoutMs = 2000, restoreContext = true, serverOptions) {
   const http = createServer();
-  const server = new Server(http);
+  const server = new Server(http, serverOptions);
   http.listen(0, '127.0.0.1');
   await once(http, 'listening');
   const socket = io(`http://127.0.0.1:${http.address().port}`, { autoConnect: false, reconnection: false, transports: ['websocket'] });
@@ -156,6 +156,45 @@ it('acknowledges replay and delivers a snapshot and live hold update after delay
   expect(interruptedRead).toHaveBeenCalledTimes(1);
 });
 
+it('does not release requests when Socket.IO recovers an old readiness notification', async (t) => {
+  const { connect, barrier, socket, database, remote, states } = await setup(t, undefined, false, { connectionStateRecovery: {} });
+  const first = await connect();
+  new ViewDbSocketServer(database, first.peer);
+  const observerInit = vi.fn();
+  const observer = remote.collection('sailings').find({}).observe({ init: observerInit });
+  t.onTestFinished(() => observer.stop());
+  await vi.waitFor(() => expect(observerInit).toHaveBeenCalledTimes(1));
+
+  const clientDisconnected = once(socket, 'disconnect');
+  const peerDisconnected = once(first.peer, 'disconnect');
+  socket.io.engine.close();
+  await Promise.all([clientDisconnected, peerDisconnected]);
+  first.peer.emit(readyEvent);
+
+  const recoveredNotification = once(socket, readyEvent);
+  const replacement = await connect();
+  expect(socket.recovered).toBe(true);
+  await recoveredNotification;
+  const read = vi.fn();
+  remote.collection('sailings').find({}).toArray(read);
+  await barrier();
+  expect(replacement.requests).toEqual([]);
+  expect(states).toHaveBeenLastCalledWith('waiting');
+
+  const context = Promise.withResolvers();
+  new ViewDbSocketServer(database, replacement.peer, undefined, undefined, undefined, undefined, context.promise);
+  await barrier();
+  expect(replacement.requests).toEqual([]);
+  context.resolve();
+  const rows = [{ _id: 'sailing', held: false }];
+  await vi.waitFor(() => {
+    expect(read).toHaveBeenCalledExactlyOnceWith(null, rows);
+    expect(observerInit).toHaveBeenCalledTimes(2);
+    expect(observerInit).toHaveBeenLastCalledWith(rows);
+  });
+  expect(replacement.requests).toHaveLength(2);
+});
+
 it('replays without disturbing a connected peer observing the same query', async (t) => {
   const { connect, socket, database, remote } = await setup(t);
   const { peer } = await connect();
@@ -186,15 +225,28 @@ it('replays without disturbing a connected peer observing the same query', async
   await vi.waitFor(() => expect(standbyChanged).toHaveBeenCalledExactlyOnceWith(initial, held, 0));
 
   const replacement = await connect();
+  const captured = Promise.withResolvers();
+  const find = collection.find.bind(collection);
+  const findSpy = vi.spyOn(collection, 'find').mockImplementationOnce((...args) => {
+    const cursor = find(...args);
+    const toArray = cursor.toArray.bind(cursor);
+    cursor.toArray = (done) => toArray((error, rows) => captured.resolve(() => done(error, rows)));
+    return cursor;
+  });
+  t.onTestFinished(() => findSpy.mockRestore());
   new ViewDbSocketServer(database, replacement.peer);
-  await vi.waitFor(() => expect(snapshot).toHaveBeenLastCalledWith([held]));
-  expect(snapshot).toHaveBeenCalledTimes(2);
+  const finishSnapshot = await captured.promise;
+  collection.save(initial);
+  await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(held, initial, 0));
+  finishSnapshot();
+  await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(2));
+  expect(snapshot).toHaveBeenLastCalledWith([initial]);
   expect(replacement.requests.filter(({ p }) => p.observe)).toHaveLength(1);
   expect(standbyInit).toHaveBeenCalledTimes(1);
-  expect(database._getObserverStats()).toMatchObject({ sharedObserverCount: 2, totalConsumerCount: 2 });
-  collection.save(initial);
-  await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(held, initial, 0));
-  await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(held, initial, 0));
+  expect(database._getObserverStats()).toMatchObject({ sharedObserverCount: 1, totalConsumerCount: 2 });
+  collection.save(held);
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(initial, held, 0));
+  await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(initial, held, 0));
 });
 
 it('cancels a legacy registration that was stopped while disconnected', async (t) => {
@@ -296,9 +348,67 @@ it('never announces readiness when context restoration rejects', async (t) => {
   remote.collection('sailings').find({}).toArray(read);
   reject(new Error('context rejected'));
   await barrier();
-  await vi.waitFor(() => expect(read).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'Timed out waiting for ViewDB readiness' })));
+  await vi.waitFor(() => expect(read).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'ViewDB context restoration failed' })));
   expect(states.mock.calls.map(([state]) => state)).toEqual(['waiting', 'failed']);
   expect(requests).toEqual([]);
+});
+
+it('returns queued hybrid reads without rewriting local edits and still caches normal reads', async (t) => {
+  const { connect, database, remote } = await setup(t);
+  const { peer } = await connect();
+  const local = new ViewDb();
+  const localSailings = local.collection('sailings');
+  const saved = { _id: 'local', held: false };
+  const edited = { ...saved, held: true };
+  const serverRow = { _id: 'sailing', held: false };
+  localSailings.insert(saved);
+  const hybrid = new Hybrid(local, remote, { cacheQueries: true, localFirst: true });
+  const read = vi.fn();
+  hybrid.collection('sailings').find({}).toArray(read);
+  await vi.waitFor(() => expect(read).toHaveBeenCalledExactlyOnceWith(null, [saved]));
+  localSailings.save(edited);
+
+  new ViewDbSocketServer(database, peer);
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  const rows = (collection, filter = {}) =>
+    new Promise((resolve, reject) => collection.find(filter).toArray((err, result) => (err ? reject(err) : resolve(result))));
+  await expect(rows(localSailings)).resolves.toEqual([edited]);
+  await expect(rows(local.collection('_cache'))).resolves.toEqual([]);
+
+  const readyRead = vi.fn();
+  hybrid.collection('sailings').find({ _id: 'sailing' }).toArray(readyRead);
+  await vi.waitFor(() => expect(readyRead).toHaveBeenLastCalledWith(null, [serverRow]));
+  await expect(rows(localSailings, { _id: 'sailing' })).resolves.toMatchObject([serverRow]);
+  await expect(rows(local.collection('_cache'))).resolves.toMatchObject([{ resultSet: ['sailing'] }]);
+});
+
+it('does not cache a local fallback from an interrupted hybrid read', async (t) => {
+  const { connect, socket, database, remote, states } = await setup(t);
+  const { peer } = await connect();
+  const queryStarted = Promise.withResolvers();
+  new ViewDbSocketServer(database, peer, () => queryStarted.resolve());
+  await vi.waitFor(() => expect(states).toHaveBeenLastCalledWith('ready'));
+  const local = new ViewDb();
+  const localSailings = local.collection('sailings');
+  const saved = { _id: 'local', held: false };
+  const edited = { ...saved, held: true };
+  localSailings.insert(saved);
+  const hybrid = new Hybrid(local, remote, { cacheQueries: true, localFirst: true });
+  const read = vi.fn();
+  hybrid.collection('sailings').find({}).toArray(read);
+  await queryStarted.promise;
+  await vi.waitFor(() => expect(read).toHaveBeenCalledExactlyOnceWith(null, [saved]));
+  localSailings.save(edited);
+  socket.disconnect();
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  const localResult = vi.fn();
+  const cacheResult = vi.fn();
+  localSailings.find({}).toArray(localResult);
+  local.collection('_cache').find({}).toArray(cacheResult);
+  await vi.waitFor(() => {
+    expect(localResult).toHaveBeenCalledExactlyOnceWith(null, [edited]);
+    expect(cacheResult).toHaveBeenCalledExactlyOnceWith(null, []);
+  });
 });
 
 it('recovers readiness after late attachment and supports a client using legacy reconnect', async (t) => {
