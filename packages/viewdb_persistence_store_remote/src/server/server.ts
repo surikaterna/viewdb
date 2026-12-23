@@ -1,6 +1,7 @@
 import _ = require('lodash');
 import { Logger } from 'slf';
-import { VdbSocket } from '../types';
+import { v4 as uuid } from 'uuid';
+import type { VdbReadinessReply, VdbSocket } from '../types';
 
 var LOG = Logger.getLogger('viewdb:remote:server');
 
@@ -126,10 +127,19 @@ function stopRegisteredObserver(registry: Map<string, SharedObserver>, observer:
 }
 
 class ViewDbSocketServer {
-  constructor(viewdb: any, socket: VdbSocket, queryDecorator?: any, globalLimit?: number, readPreference?: any, batchMs?: number) {
+  constructor(
+    viewdb: any,
+    socket: VdbSocket,
+    queryDecorator?: any,
+    globalLimit?: number,
+    readPreference?: any,
+    batchMs?: number,
+    contextReady?: Promise<void>
+  ) {
     var _observers: Record<string, ObserveRegistration> = {};
     var _queryDecorator: any;
-    var _socketId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    var _socketId = uuid();
+    let readiness: VdbReadinessReply = contextReady ? null : { generation: _socketId };
     var _batchMs = batchMs || 0;
     var _disconnected = false;
     var _cancelledObserves = new Set<string>();
@@ -154,6 +164,11 @@ class ViewDbSocketServer {
     });
 
     socket.on('/vdb/request', function (request: any) {
+      // Socket.IO flushes buffered packets before the client's connect listener.
+      // Legacy requests have no generation; opted-in requests must match this handler.
+      if (_disconnected || (request.generation !== undefined && (!readiness || !('generation' in readiness) || request.generation !== _socketId))) {
+        return;
+      }
       if (request.p.find) {
         _queryDecorator(request.p.collection, request.p.find, function (decoratedQuery: any) {
           var cursor = viewdb.collection(request.p.collection).find(decoratedQuery);
@@ -400,6 +415,26 @@ class ViewDbSocketServer {
         throw new Error('Unknown request from client: ' + _.keys(request) + ' || ' + JSON.stringify(request.p));
       }
     });
+    socket.on('/vdb/ready/request', (ack: (reply: VdbReadinessReply) => void) => {
+      if (!_disconnected && typeof ack === 'function') ack(readiness);
+    });
+    const notify = () => {
+      if (!_disconnected) socket.emit('/vdb/ready');
+    };
+    if (contextReady) {
+      void contextReady.then(
+        () => {
+          readiness = { generation: _socketId };
+          notify();
+        },
+        (error) => {
+          if (_disconnected) return;
+          LOG.warn('ViewDB context restoration failed: %s', error);
+          readiness = { error: 'ViewDB context restoration failed' };
+          notify();
+        }
+      );
+    } else notify();
   }
 }
 
