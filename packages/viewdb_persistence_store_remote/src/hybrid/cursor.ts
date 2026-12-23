@@ -70,7 +70,7 @@ class HybridCursor {
       if (localData) {
         var combinedResult = kuery.find(reconcile(localData, remoteData!));
         callback(null, combinedResult);
-        if (_.isFunction(self._onCacheUpdateCallback)) {
+        if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
           self._onCacheUpdateCallback(self._query, skip, limit, sort, project, combinedResult);
         }
       }
@@ -87,7 +87,7 @@ class HybridCursor {
         if (!(remoteErr && self._options.throwRemoteErr)) {
           var combinedResult = kuery.find(reconcile(localData!, remoteData || []));
           callback(null, combinedResult);
-          if (_.isFunction(self._onCacheUpdateCallback)) {
+          if (!remoteErr && _.isFunction(self._onCacheUpdateCallback)) {
             self._onCacheUpdateCallback(self._query, skip, limit, sort, project, combinedResult);
           }
         }
