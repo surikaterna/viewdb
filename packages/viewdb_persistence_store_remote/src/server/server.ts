@@ -19,7 +19,6 @@ interface ConsumerCallbacks {
   socket: VdbSocket;
   events: { i?: boolean; a?: boolean; r?: boolean; c?: boolean; m?: boolean };
   ready: boolean;
-  startSnapshot?: () => void;
 }
 
 interface SharedObserver {
@@ -282,9 +281,11 @@ class ViewDbSocketServer {
           let afterAck: (() => void) | undefined;
           if (shared) {
             shared.consumers.set(consumerId, consumer);
-            if (events.i) {
+            if (!events.i) {
+              consumer.ready = true;
+            } else if (shared.initialized) {
               const isCurrent = () => _observers[observeId]?.token === registrationToken && shared.consumers.get(consumerId) === consumer;
-              const snapshot = () => {
+              afterAck = () => {
                 if (!isCurrent()) return;
                 const initCursor = viewdb.collection(request.p.collection).find(decoratedQuery);
                 if (readPreference && initCursor.setReadPreference) initCursor.setReadPreference(readPreference);
@@ -299,10 +300,6 @@ class ViewDbSocketServer {
                   consumer.ready = true;
                 });
               };
-              if (shared.initialized) afterAck = snapshot;
-              else consumer.startSnapshot = snapshot;
-            } else {
-              consumer.ready = true;
             }
           } else {
             // Create new shared observer
@@ -333,17 +330,11 @@ class ViewDbSocketServer {
 
             var observeOptions: any = {
               init: function (result: unknown) {
-                newShared.initialized = true;
                 const initialize = () => {
-                  if (newShared.consumers.get(consumerId) === consumer) {
-                    if (events.i) sendChange(socket, { i: { r: result } }, request);
-                    consumer.ready = true;
-                  }
+                  newShared.initialized = true;
                   newShared.consumers.forEach((entry) => {
-                    const start = entry.startSnapshot;
-                    if (!start) return;
-                    entry.startSnapshot = undefined;
-                    queueMicrotask(start);
+                    if (entry.events.i) sendChange(entry.socket, { i: { r: result } }, entry.request);
+                    entry.ready = true;
                   });
                 };
                 // Some backing stores initialize synchronously, before the handle is acknowledged.

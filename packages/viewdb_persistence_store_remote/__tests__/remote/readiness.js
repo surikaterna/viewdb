@@ -99,7 +99,8 @@ it('acknowledges replay and delivers a snapshot and live hold update after delay
   const count = vi.fn();
   const find = vi.fn();
   const newSnapshot = vi.fn();
-  const newObserver = sailing().observe({ init: newSnapshot });
+  const newChanges = vi.fn();
+  const newObserver = sailing().observe({ init: newSnapshot, changed: newChanges });
   const stoppedSnapshot = vi.fn();
   const stopped = sailing().observe({ init: stoppedSnapshot });
   stopped.stop();
@@ -123,9 +124,23 @@ it('acknowledges replay and delivers a snapshot and live hold update after delay
   expect(replacement.requests).toEqual([]);
   expect(acknowledgments).toEqual([]);
 
+  const collection = database.collection('sailings');
+  const backingInit = Promise.withResolvers();
+  const findCursor = collection.find.bind(collection);
+  const findSpy = vi.spyOn(collection, 'find').mockImplementationOnce((...args) => {
+    const cursor = findCursor(...args);
+    const observe = cursor.observe.bind(cursor);
+    cursor.observe = (options) => observe({ ...options, init: (rows) => backingInit.resolve(() => options.init(rows)) });
+    return cursor;
+  });
+  t.onTestFinished(() => findSpy.mockRestore());
   finishDecorator((_collection, query, done) => done(query));
   await handlerInstalled;
   replacement.peer.emit(readyEvent); // Duplicate signal must not trigger replay.
+  const finishInit = await backingInit.promise;
+  await vi.waitFor(() => expect(acknowledgments).toHaveLength(2));
+  expect(newSnapshot).not.toHaveBeenCalled();
+  finishInit();
   await vi.waitFor(() => {
     expect(oldSnapshot).toHaveBeenCalledTimes(2);
     expect(oldSnapshot).toHaveBeenLastCalledWith([{ _id: 'sailing', held: true }]);
@@ -133,6 +148,8 @@ it('acknowledges replay and delivers a snapshot and live hold update after delay
     expect(count).toHaveBeenCalledExactlyOnceWith(null, 1);
     expect(find).toHaveBeenCalledExactlyOnceWith(null, [{ _id: 'sailing', held: true }]);
   });
+  // One backing observer, plus the queued find and count. Neither observer needs a second read.
+  expect(findSpy).toHaveBeenCalledTimes(3);
   const registrations = replacement.requests.filter(({ p }) => p.observe);
   expect(registrations).toHaveLength(2);
   expect(new Set(registrations.map(({ p }) => p.id)).size).toBe(2);
@@ -143,7 +160,11 @@ it('acknowledges replay and delivers a snapshot and live hold update after delay
   expect(database._getObserverStats().totalConsumerCount).toBe(2);
 
   database.collection('sailings').save({ _id: 'sailing', held: false });
-  await vi.waitFor(() => expect(oldChanges).toHaveBeenCalledExactlyOnceWith({ _id: 'sailing', held: true }, { _id: 'sailing', held: false }, 0));
+  await vi.waitFor(() => {
+    for (const changes of [oldChanges, newChanges]) {
+      expect(changes).toHaveBeenCalledExactlyOnceWith({ _id: 'sailing', held: true }, { _id: 'sailing', held: false }, 0);
+    }
+  });
   newObserver.stop();
   await barrier();
   expect(database._getObserverStats().totalConsumerCount).toBe(1);
