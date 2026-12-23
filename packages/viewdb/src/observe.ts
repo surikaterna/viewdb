@@ -10,6 +10,7 @@ class Observer {
   _collection: CollectionLike;
   _cache: VDocument[] | null;
   _refreshPending: boolean;
+  private initialized = false;
 
   constructor(query: QueryObject, queryOptions: QueryObject, collection: CollectionLike, options: ObserveOptions) {
     this._query = query;
@@ -23,7 +24,7 @@ class Observer {
     const enableBatching = options.enableBatching === true;
 
     const listener = function (changedDocs?: VDocument[]) {
-      if (self._cache !== null && self.isIrrelevant(changedDocs)) {
+      if (self.initialized && self.isIrrelevant(changedDocs)) {
         return;
       }
 
@@ -42,7 +43,7 @@ class Observer {
       }
     };
     collection.on('change', listener);
-    this.refresh(true);
+    this.refresh();
 
     return {
       stop: function () {
@@ -82,17 +83,19 @@ class Observer {
     return true;
   }
 
-  refresh(initial?: boolean): void {
+  refresh(): void {
     const self = this;
     this._collection._getDocuments(this._query, function (err: Error | null, result?: VDocument[]) {
+      if (self._cache === null || err || result === undefined) return;
+      const initial = !self.initialized;
+      self.initialized = true;
       if (initial && self._options.init) {
-        self._cache = result!;
-        self._options.init(result!);
+        self._cache = result;
+        self._options.init(result);
       } else {
-        const old = self._cache;
-        self._cache = merge(
-          old,
-          result!,
+        const updated = merge(
+          self._cache,
+          result,
           _.defaults(
             {
               comparatorId: function (a: VDocument, b: VDocument) {
@@ -105,6 +108,8 @@ class Observer {
             self._options
           )
         );
+        // A consumer can stop from inside a merge callback.
+        if (self._cache !== null) self._cache = updated;
       }
     });
   }

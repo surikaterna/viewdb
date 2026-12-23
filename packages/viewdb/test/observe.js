@@ -1,7 +1,43 @@
+const { EventEmitter } = require('node:events');
 var ViewDb = require('..');
 var _ = require('lodash');
 
 describe('Observe', () => {
+  it('initializes after a failed first read, preserves the snapshot on refresh failure, and ignores reads after stop', () => {
+    const collection = new EventEmitter();
+    const reads = [];
+    collection._getDocuments = (_query, done) => {
+      reads.push(done);
+    };
+    const init = vi.fn();
+    const changed = vi.fn();
+    const handle = new ViewDb.Observer({ query: { _id: 'sailing' } }, {}, collection, { init, changed });
+    const original = { _id: 'sailing', held: false };
+    const updated = { ...original, held: true };
+    reads.shift()(new Error('initial read failed'));
+    expect(init).not.toHaveBeenCalled();
+    collection.emit('change', [{ _id: 'unrelated' }]);
+    reads.shift()(null, [original]);
+    expect(init).toHaveBeenCalledExactlyOnceWith([original]);
+
+    collection.emit('change');
+    reads.shift()(new Error('read failed'));
+    collection.emit('change');
+    reads.shift()(null, [updated]);
+    expect(changed).toHaveBeenCalledExactlyOnceWith(original, updated, 0);
+
+    changed.mockImplementationOnce(() => handle.stop());
+    collection.emit('change');
+    collection.emit('change');
+    collection.emit('change');
+    reads.shift()(null, [original]);
+    reads.shift()(new Error('connection closed'));
+    reads.shift()(null, [updated]);
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(changed).toHaveBeenLastCalledWith(updated, original, 0);
+    expect(init).toHaveBeenCalledTimes(1);
+  });
+
   it('#observe with insert', () =>
     new Promise((resolve, reject) => {
       var store = new ViewDb();
