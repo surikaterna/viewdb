@@ -10,6 +10,10 @@ class Observer {
   _collection: CollectionLike;
   _cache: VDocument[] | null;
   _refreshPending: boolean;
+  private readsStarted = 0;
+  private readsApplied = 0;
+  private pendingResults?: Map<number, VDocument[] | undefined>;
+  private initialized = false;
 
   constructor(query: QueryObject, queryOptions: QueryObject, collection: CollectionLike, options: ObserveOptions) {
     this._query = query;
@@ -23,7 +27,7 @@ class Observer {
     const enableBatching = options.enableBatching === true;
 
     const listener = function (changedDocs?: VDocument[]) {
-      if (self._cache !== null && self.isIrrelevant(changedDocs)) {
+      if (self.readsStarted === self.readsApplied && self.isIrrelevant(changedDocs)) {
         return;
       }
 
@@ -42,11 +46,12 @@ class Observer {
       }
     };
     collection.on('change', listener);
-    this.refresh(true);
+    this.refresh();
 
     return {
       stop: function () {
         self._cache = null;
+        self.pendingResults = undefined;
         collection.removeListener('change', listener);
       }
     } as any;
@@ -82,31 +87,41 @@ class Observer {
     return true;
   }
 
-  refresh(initial?: boolean): void {
-    const self = this;
-    this._collection._getDocuments(this._query, function (err: Error | null, result?: VDocument[]) {
-      if (initial && self._options.init) {
-        self._cache = result!;
-        self._options.init(result!);
-      } else {
-        const old = self._cache;
-        self._cache = merge(
-          old,
-          result!,
-          _.defaults(
-            {
-              comparatorId: function (a: VDocument, b: VDocument) {
-                return _.get(a, '_id') === _.get(b, '_id');
-              },
-              keyFn: function (doc: VDocument) {
-                return String(_.get(doc, '_id'));
-              }
-            },
-            self._options
-          )
-        );
+  refresh(): void {
+    if (this._cache === null) return;
+    const read = this.readsStarted++;
+    this._collection._getDocuments({ ...this._query, ...this._queryOptions }, (_err, result) => {
+      if (this._cache === null) return;
+      // Preserve captured intermediate states without applying a delta before its baseline.
+      if (read !== this.readsApplied) {
+        this.pendingResults ??= new Map();
+        this.pendingResults.set(read, result);
+        return;
+      }
+      this.applyResult(result);
+      while (this._cache !== null && this.pendingResults?.has(this.readsApplied)) {
+        const next = this.pendingResults.get(this.readsApplied);
+        this.pendingResults.delete(this.readsApplied);
+        this.applyResult(next);
       }
     });
+  }
+
+  private applyResult(result: VDocument[] | undefined): void {
+    if (result) {
+      if (!this.initialized && this._options.init) {
+        this._cache = result;
+        this._options.init(result);
+      } else {
+        const cache = this._cache!;
+        const hasId = (doc: VDocument) => doc._id != null;
+        const keyFn = result.every(hasId) && cache.every(hasId) ? (doc: VDocument) => String(doc._id) : undefined;
+        const merged = merge(cache, result, { ...this._options, keyFn });
+        if (this._cache !== null) this._cache = merged;
+      }
+      this.initialized = true;
+    }
+    this.readsApplied++;
   }
 }
 

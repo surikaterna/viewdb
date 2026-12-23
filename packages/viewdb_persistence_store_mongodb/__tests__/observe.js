@@ -245,7 +245,7 @@ describe('Observe', function () {
 
   it('#oplog observe stop before initial load prevents listener registration', async () => {
     var loadInitialCallback;
-    var listenCalls = 0;
+    const dispose = vi.fn();
     var initCalls = 0;
     var collection = {
       _collection: {
@@ -262,10 +262,7 @@ describe('Observe', function () {
     };
     var oplogListener = {
       listen: function () {
-        listenCalls++;
-        return {
-          dispose: function () {}
-        };
+        return { dispose };
       }
     };
     var handle = new Observer(
@@ -283,7 +280,7 @@ describe('Observe', function () {
     await handle.stop();
     loadInitialCallback(null, [{ _id: 'late' }]);
 
-    expect(listenCalls).toBe(0);
+    expect(dispose).toHaveBeenCalledOnce();
     expect(initCalls).toBe(0);
   });
 });

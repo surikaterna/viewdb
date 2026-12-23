@@ -22,7 +22,7 @@ interface ConsumerCallbacks {
 }
 
 interface SharedObserver {
-  initialized: boolean;
+  rows: unknown[] | null;
   handle: { stop: () => void; getStats?: () => { evalCount: number; matchCount: number; rawChangedCount: number; emittedChangedCount: number } } | null;
   consumers: Map<string, ConsumerCallbacks>;
 }
@@ -281,32 +281,17 @@ class ViewDbSocketServer {
           let afterAck: (() => void) | undefined;
           if (shared) {
             shared.consumers.set(consumerId, consumer);
-            if (!events.i) {
+            afterAck = () => {
+              if (shared.consumers.get(consumerId) !== consumer || shared.rows === null) return;
+              if (events.i) sendChange(socket, { i: { r: shared.rows.slice() } }, request);
               consumer.ready = true;
-            } else if (shared.initialized) {
-              const isCurrent = () => _observers[observeId]?.token === registrationToken && shared.consumers.get(consumerId) === consumer;
-              afterAck = () => {
-                if (!isCurrent()) return;
-                const initCursor = viewdb.collection(request.p.collection).find(decoratedQuery);
-                if (readPreference && initCursor.setReadPreference) initCursor.setReadPreference(readPreference);
-                if (request.p.sort) initCursor.sort(request.p.sort);
-                if (effectiveLimit !== undefined) initCursor.limit(effectiveLimit);
-                if (_.isNumber(request.p.skip)) initCursor.skip(request.p.skip);
-                if (request.p.project && initCursor.project) initCursor.project(request.p.project);
-                initCursor.toArray((err: Error | null, result: unknown) => {
-                  initCursor.close(function (_err: Error | null) {});
-                  if (!isCurrent()) return;
-                  if (!err && result) sendChange(socket, { i: { r: result } }, request);
-                  consumer.ready = true;
-                });
-              };
-            }
+            };
           } else {
             // Create new shared observer
             var newShared: SharedObserver = {
               handle: null,
               consumers: new Map(),
-              initialized: false
+              rows: null
             };
             newShared.consumers.set(consumerId, consumer);
             registry.set(key, newShared);
@@ -329,9 +314,10 @@ class ViewDbSocketServer {
             }
 
             var observeOptions: any = {
-              init: function (result: unknown) {
+              init: function (result: unknown[]) {
                 const initialize = () => {
-                  newShared.initialized = true;
+                  // Keep late joins on the same baseline as the subsequent indexed deltas.
+                  newShared.rows = result.slice();
                   newShared.consumers.forEach((entry) => {
                     if (entry.events.i) sendChange(entry.socket, { i: { r: result } }, entry.request);
                     entry.ready = true;
@@ -342,15 +328,22 @@ class ViewDbSocketServer {
                 else afterAck = initialize;
               },
               added: function (e: any, index: number) {
+                newShared.rows?.splice(index, 0, e);
                 broadcastChange(newShared, 'a', { e: e, i: index });
               },
               removed: function (e: any, index: number) {
+                newShared.rows?.splice(index, 1);
                 broadcastChange(newShared, 'r', { e: e, i: index });
               },
               changed: function (asis: any, tobe: any, index: number) {
+                if (newShared.rows) newShared.rows[index] = tobe;
                 broadcastChange(newShared, 'c', { o: asis, n: tobe, i: index });
               },
               moved: function (e: any, oldIndex: number, newIndex: number) {
+                if (newShared.rows) {
+                  const [row] = newShared.rows.splice(oldIndex, 1);
+                  newShared.rows.splice(newIndex, 0, row);
+                }
                 broadcastChange(newShared, 'm', { e: e, o: oldIndex, n: newIndex });
               },
               oplog: true,

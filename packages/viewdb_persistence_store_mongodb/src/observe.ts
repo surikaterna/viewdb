@@ -2,7 +2,7 @@ import _ = require('lodash');
 import Kuery = require('kuery');
 import { projectDocument } from './utils';
 import { LoggerFactory } from 'slf';
-import type { ObserveOptions } from 'viewdb/dist/types';
+import type { ObserveOptions, VDocument } from 'viewdb/dist/types';
 
 var ViewDB = require('viewdb');
 var merge = ViewDB.merge;
@@ -28,6 +28,9 @@ class Observer {
   _rawChangedCount: number = 0;
   _emittedChangedCount: number = 0;
   _disposed: boolean = false;
+  private loading = true;
+  private reload = false;
+  private refreshResult?: () => void;
 
   constructor(query: any, queryOptions: any, collection: any, options: any, oplogListener?: any) {
     var self = this;
@@ -52,14 +55,13 @@ class Observer {
       this._emittedInWindow = new Map();
     }
 
-    self.loadInitial(function () {
-      if (self._disposed) return;
-      self.listener = oplogListener.listen(namespace, self._onOperation, self);
-    });
+    this.listener = oplogListener.listen(namespace, this._onOperation, this);
+    this.loadInitial();
 
     var dispose = function () {
       if (self._disposed) return Promise.resolve();
       self._disposed = true;
+      self.refreshResult = undefined;
       if (self._flushTimer) {
         clearTimeout(self._flushTimer);
         self._flushTimer = null;
@@ -80,23 +82,39 @@ class Observer {
     } as any;
   }
 
-  loadInitial(cb: () => void): void {
-    var self = this;
-    var newQuery = _.merge(this._query, self._queryOptions);
-    this._collection._getDocuments(newQuery, function (err: Error | null, result?: any[]) {
-      if (self._disposed) return;
-      if (self._options.init) {
-        self._options.init(result || []);
-      } else {
-        merge(null, result, _.defaults({ comparatorId: comparator }, self._options));
-      }
-      self._cache = _.map(result, '_id');
-      self._cacheIndex = new Map();
-      for (var i = 0; i < self._cache.length; i++) {
-        self._cacheIndex.set(self._cache[i], i);
-      }
-      cb();
-    });
+  loadInitial(): void {
+    let previous: VDocument[] | null = null;
+    const read = () => {
+      if (this._disposed) return;
+      this.loading = true;
+      this.reload = false;
+      const query = { ...this._query, ...this._queryOptions };
+      this._collection._getDocuments(query, (_err: Error | null, result?: VDocument[]) => {
+        if (this._disposed) return;
+        if (result || previous === null) {
+          const rows = result ?? [];
+          this._cache = _.map(rows, '_id') as string[];
+          this._cacheIndex!.clear();
+          this._cache.forEach((id, index) => {
+            this._cacheIndex!.set(id, index);
+          });
+          if (previous === null && this._options.init) {
+            this._options.init(rows);
+          } else {
+            merge(previous, rows, { ...this._options, comparatorId: comparator });
+          }
+          previous = rows;
+        }
+        // An event may already be reflected in the snapshot. Refresh rather
+        // than replaying overlapping operations against unknown row positions.
+        if (this.reload) queueMicrotask(read);
+        else this.loading = false;
+      });
+    };
+    // Indexed oplog deltas alone cannot maintain a sorted, bounded, or projected query result.
+    const { sort, skip, limit, project } = this._queryOptions;
+    if (sort || skip || limit || project) this.refreshResult = read;
+    read();
   }
 
   getStats(): { evalCount: number; matchCount: number; rawChangedCount: number; emittedChangedCount: number } {
@@ -111,8 +129,13 @@ class Observer {
   _onOperation(doc: any): void {
     if (this._disposed) return;
     this._evalCount++;
-    if (!this._cache) {
-      log.warn('Got oplog event for document but cache was already disposed');
+    if (this.loading) {
+      this.reload = true;
+      return;
+    }
+    if (this.refreshResult) {
+      const matches = doc.op !== 'd' && this._checkKuery(doc.o);
+      if (matches || this._queryOptions.skip || this._queryOptions.project || this._cacheIndex!.has(doc.o._id)) this.refreshResult();
       return;
     }
     switch (doc.op) {
@@ -248,8 +271,8 @@ class Observer {
   }
 }
 
-var comparator = function (a: { _id: string }, b: { _id: string }) {
-  return a._id === b._id;
-};
+function comparator(a: VDocument, b: VDocument): boolean {
+  return a._id == null || b._id == null ? _.isEqual(a, b) : _.isEqual(a._id, b._id);
+}
 
 export = Observer;

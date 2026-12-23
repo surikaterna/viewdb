@@ -100,7 +100,6 @@ it('acknowledges replay and delivers a snapshot and live hold update after delay
   const find = vi.fn();
   const newSnapshot = vi.fn();
   const newChanges = vi.fn();
-  const newObserver = sailing().observe({ init: newSnapshot, changed: newChanges });
   const stoppedSnapshot = vi.fn();
   const stopped = sailing().observe({ init: stoppedSnapshot });
   stopped.stop();
@@ -126,18 +125,26 @@ it('acknowledges replay and delivers a snapshot and live hold update after delay
 
   const collection = database.collection('sailings');
   const backingInit = Promise.withResolvers();
-  const findCursor = collection.find.bind(collection);
-  const findSpy = vi.spyOn(collection, 'find').mockImplementationOnce((...args) => {
-    const cursor = findCursor(...args);
-    const observe = cursor.observe.bind(cursor);
-    cursor.observe = (options) => observe({ ...options, init: (rows) => backingInit.resolve(() => options.init(rows)) });
-    return cursor;
+  const findSpy = vi.spyOn(collection, 'find');
+  const getDocuments = collection._getDocuments.bind(collection);
+  const readSpy = vi.spyOn(collection, '_getDocuments').mockImplementationOnce((query, done) => {
+    getDocuments(query, (err, rows) => backingInit.resolve(() => done(err, rows)));
   });
-  t.onTestFinished(() => findSpy.mockRestore());
+  t.onTestFinished(() => {
+    findSpy.mockRestore();
+    readSpy.mockRestore();
+  });
   finishDecorator((_collection, query, done) => done(query));
   await handlerInstalled;
   replacement.peer.emit(readyEvent); // Duplicate signal must not trigger replay.
   const finishInit = await backingInit.promise;
+  await vi.waitFor(() => {
+    expect(acknowledgments).toHaveLength(1);
+    expect(count).toHaveBeenCalledExactlyOnceWith(null, 1);
+    expect(find).toHaveBeenCalledExactlyOnceWith(null, [{ _id: 'sailing', held: true }]);
+  });
+  collection.save({ _id: 'sailing', held: false });
+  const newObserver = sailing().observe({ init: newSnapshot, changed: newChanges });
   await vi.waitFor(() => expect(acknowledgments).toHaveLength(2));
   expect(newSnapshot).not.toHaveBeenCalled();
   finishInit();
@@ -145,8 +152,6 @@ it('acknowledges replay and delivers a snapshot and live hold update after delay
     expect(oldSnapshot).toHaveBeenCalledTimes(2);
     expect(oldSnapshot).toHaveBeenLastCalledWith([{ _id: 'sailing', held: true }]);
     expect(newSnapshot).toHaveBeenCalledExactlyOnceWith([{ _id: 'sailing', held: true }]);
-    expect(count).toHaveBeenCalledExactlyOnceWith(null, 1);
-    expect(find).toHaveBeenCalledExactlyOnceWith(null, [{ _id: 'sailing', held: true }]);
   });
   // One backing observer, plus the queued find and count. Neither observer needs a second read.
   expect(findSpy).toHaveBeenCalledTimes(3);
@@ -159,10 +164,16 @@ it('acknowledges replay and delivers a snapshot and live hold update after delay
   expect(stoppedSnapshot).not.toHaveBeenCalled();
   expect(database._getObserverStats().totalConsumerCount).toBe(2);
 
-  database.collection('sailings').save({ _id: 'sailing', held: false });
   await vi.waitFor(() => {
     for (const changes of [oldChanges, newChanges]) {
       expect(changes).toHaveBeenCalledExactlyOnceWith({ _id: 'sailing', held: true }, { _id: 'sailing', held: false }, 0);
+    }
+  });
+  collection.save({ _id: 'sailing', held: true });
+  await vi.waitFor(() => {
+    for (const changes of [oldChanges, newChanges]) {
+      expect(changes).toHaveBeenCalledTimes(2);
+      expect(changes).toHaveBeenLastCalledWith({ _id: 'sailing', held: false }, { _id: 'sailing', held: true }, 0);
     }
   });
   newObserver.stop();
@@ -216,7 +227,7 @@ it('does not release requests when Socket.IO recovers an old readiness notificat
   expect(replacement.requests).toHaveLength(2);
 });
 
-it('initializes a replaying observer with one snapshot read while its shared peer receives writes', async (t) => {
+it('replays a sorted limited observer from the shared rows without querying again', async (t) => {
   const { connect, socket, database, remote } = await setup(t);
   const { peer } = await connect();
   new ViewDbSocketServer(database, peer);
@@ -228,49 +239,40 @@ it('initializes a replaying observer with one snapshot read while its shared pee
   const otherRemote = new ViewDb(new Client(otherTransport));
   const standbyInit = vi.fn();
   const standbyChanged = vi.fn();
-  otherRemote.collection('sailings').find({}).observe({ init: standbyInit, changed: standbyChanged });
-  const initial = { _id: 'sailing', held: false };
-  const held = { ...initial, held: true };
-  await vi.waitFor(() => expect(standbyInit).toHaveBeenCalledExactlyOnceWith([initial]));
+  const query = (client) => client.collection('sailings').find({}).sort({ rank: 1 }).limit(2);
+  const collection = database.collection('sailings');
+  const initial = { _id: 'sailing', held: false, rank: 1 };
+  const held = { ...initial, held: true, rank: 3 };
+  const second = { _id: 'second', rank: 2 };
+  collection.save([initial, second, { _id: 'outside', rank: 4 }]);
+  query(otherRemote).observe({ init: standbyInit, changed: standbyChanged });
+  await vi.waitFor(() => expect(standbyInit).toHaveBeenCalledExactlyOnceWith([initial, second]));
 
   const snapshot = vi.fn();
   const changed = vi.fn();
-  const observer = remote.collection('sailings').find({}).observe({ init: snapshot, changed });
+  const observer = query(remote).observe({ init: snapshot, changed });
   t.onTestFinished(() => observer.stop());
-  await vi.waitFor(() => expect(snapshot).toHaveBeenCalledExactlyOnceWith([initial]));
+  await vi.waitFor(() => expect(snapshot).toHaveBeenCalledExactlyOnceWith([initial, second]));
   const disconnected = once(peer, 'disconnect');
   socket.disconnect();
   await disconnected;
-  const collection = database.collection('sailings');
   collection.save(held);
-  await vi.waitFor(() => expect(standbyChanged).toHaveBeenCalledExactlyOnceWith(initial, held, 0));
+  await vi.waitFor(() => expect(standbyChanged).toHaveBeenCalledExactlyOnceWith(initial, held, 1));
 
   const replacement = await connect();
-  const captured = Promise.withResolvers();
-  const find = collection.find.bind(collection);
-  const findSpy = vi.spyOn(collection, 'find').mockImplementationOnce((...args) => {
-    const cursor = find(...args);
-    const toArray = cursor.toArray.bind(cursor);
-    cursor.toArray = (done) => toArray((error, rows) => captured.resolve(() => done(error, rows)));
-    return cursor;
-  });
+  const findSpy = vi.spyOn(collection, 'find');
   t.onTestFinished(() => findSpy.mockRestore());
   new ViewDbSocketServer(database, replacement.peer);
-  const finishSnapshot = await captured.promise;
-  collection.save(initial);
-  await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(held, initial, 0));
-  collection.save(held);
-  await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(initial, held, 0));
-  finishSnapshot();
   await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(2));
-  expect(snapshot).toHaveBeenLastCalledWith([held]);
-  expect(findSpy).toHaveBeenCalledTimes(1);
+  expect(snapshot).toHaveBeenLastCalledWith([second, held]);
+  expect(findSpy).not.toHaveBeenCalled();
   expect(replacement.requests.filter(({ p }) => p.observe)).toHaveLength(1);
   expect(standbyInit).toHaveBeenCalledTimes(1);
   expect(database._getObserverStats()).toMatchObject({ sharedObserverCount: 1, totalConsumerCount: 2 });
-  collection.save(initial);
-  await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(held, initial, 0));
-  await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(held, initial, 0));
+  const released = { ...held, held: false };
+  collection.save(released);
+  await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(held, released, 1));
+  await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(held, released, 1));
 });
 
 it('cancels a legacy registration that was stopped while disconnected', async (t) => {
