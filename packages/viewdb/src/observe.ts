@@ -85,14 +85,14 @@ class Observer {
   refresh(initial?: boolean): void {
     const self = this;
     this._collection._getDocuments(this._query, function (err: Error | null, result?: VDocument[]) {
+      if (self._cache === null || err || result === undefined) return;
       if (initial && self._options.init) {
-        self._cache = result!;
-        self._options.init(result!);
+        self._cache = result;
+        self._options.init(result);
       } else {
-        const old = self._cache;
-        self._cache = merge(
-          old,
-          result!,
+        const updated = merge(
+          self._cache,
+          result,
           _.defaults(
             {
               comparatorId: function (a: VDocument, b: VDocument) {
@@ -105,6 +105,8 @@ class Observer {
             self._options
           )
         );
+        // A consumer can stop from inside a merge callback.
+        if (self._cache !== null) self._cache = updated;
       }
     });
   }
