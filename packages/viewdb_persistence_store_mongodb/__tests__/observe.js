@@ -1,5 +1,5 @@
 var _ = require('lodash');
-var MongoClient = require('mongodb').MongoClient;
+var { MongoClient, ObjectId } = require('mongodb');
 var ViewDb = require('viewdb');
 var Store = require('../dist/store');
 var Observer = require('../dist/observe');
@@ -12,6 +12,22 @@ describe('Observe', function () {
 
   const getDb = () => _db;
   const getVDb = () => new ViewDb(new Store(getDb()));
+
+  function getObserverCollection(mode) {
+    let operation;
+    class OplogListener {
+      listen(_namespace, listener, context) {
+        operation = listener.bind(context);
+        return { dispose() {} };
+      }
+    }
+    return {
+      collection: new Store(_db, mode === 'oplog', OplogListener).collection(COLLECTION_NAME),
+      notifyOplog(event) {
+        operation?.(event);
+      }
+    };
+  }
 
   beforeAll(async () => {
     const mongoClient = await MongoClient.connect(global.__MONGO_URI__);
@@ -141,6 +157,80 @@ describe('Observe', function () {
       });
     }));
 
+  it.each(['legacy', 'oplog'])('#%s observe preserves projected duplicates and hides their IDs', async (mode) => {
+    const first = { _id: new ObjectId(), active: true, held: false, rank: 1 };
+    const second = { _id: new ObjectId(), active: true, held: false, rank: 2 };
+    const third = { _id: new ObjectId(), active: true, held: false, rank: 3 };
+    await _db.collection(COLLECTION_NAME).insertMany([first, second]);
+
+    const { collection, notifyOplog } = getObserverCollection(mode);
+    const projection = Object.freeze({ _id: 0, held: 1 });
+    const init = vi.fn();
+    const added = vi.fn();
+    const changed = vi.fn();
+    const moved = vi.fn();
+    const removed = vi.fn();
+    const handle = collection.find({ active: true }).sort({ rank: 1 }).project(projection).observe({ init, added, changed, moved, removed });
+    try {
+      const held = { held: true };
+      const unheld = { held: false };
+      await vi.waitFor(() => expect(init).toHaveBeenCalledExactlyOnceWith([unheld, unheld]));
+
+      await collection.insert(third);
+      notifyOplog({ op: 'i', o: third });
+      await vi.waitFor(() => expect(added).toHaveBeenCalledExactlyOnceWith(unheld, 2));
+
+      await collection.updateOne({ _id: third._id }, { $set: { rank: 0 } });
+      notifyOplog({ op: 'u', o: { ...third, rank: 0 } });
+      await vi.waitFor(() => expect(moved).toHaveBeenCalledExactlyOnceWith(unheld, 2, 0));
+
+      await collection.updateOne({ _id: second._id }, { $set: held });
+      notifyOplog({ op: 'u', o: { ...second, ...held } });
+      await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(unheld, held, 2));
+
+      await collection.updateOne({ _id: first._id }, { $set: { active: false } });
+      notifyOplog({ op: 'u', o: { ...first, active: false } });
+      await vi.waitFor(() => expect(removed).toHaveBeenCalledExactlyOnceWith(unheld, 1));
+
+      await collection.deleteOne({ _id: second._id });
+      notifyOplog({ op: 'd', o: { _id: second._id } });
+      await vi.waitFor(() =>
+        expect(removed.mock.calls).toEqual([
+          [unheld, 1],
+          [held, 1]
+        ])
+      );
+      expect(added).toHaveBeenCalledTimes(1);
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(moved).toHaveBeenCalledTimes(1);
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  it.each(['legacy', 'oplog'])('#%s observe with an ID-only exclusion distinguishes BSON IDs from strings', async (mode) => {
+    const id = new ObjectId('5f6789012345678901234567');
+    const initial = { held: false, note: 'retained' };
+    await _db.collection(COLLECTION_NAME).insertMany([
+      { _id: id, ...initial },
+      { _id: id.toHexString(), ...initial }
+    ]);
+
+    const { collection, notifyOplog } = getObserverCollection(mode);
+    const init = vi.fn();
+    const changed = vi.fn();
+    const handle = collection.find({}).sort({ _id: 1 }).project({ _id: 0 }).observe({ init, changed });
+    try {
+      await vi.waitFor(() => expect(init).toHaveBeenCalledExactlyOnceWith([initial, initial]));
+      const held = { ...initial, held: true };
+      await collection.updateOne({ _id: id }, { $set: { held: true } });
+      notifyOplog({ op: 'u', o: { _id: id, ...held } });
+      await vi.waitFor(() => expect(changed).toHaveBeenCalledExactlyOnceWith(initial, held, 1));
+    } finally {
+      await handle.stop();
+    }
+  });
+
   it('#oplog observe keeps cache index in sync after remove shifts and update', () => {
     var buildDoc = function (id) {
       return {
@@ -243,9 +333,95 @@ describe('Observe', function () {
     expect(changedCalls[0][2]).toBe(0);
   });
 
-  it('#oplog observe stop before initial load prevents listener registration', async () => {
+  it('#oplog observe catches writes during the initial snapshot and during catch-up', async (t) => {
+    const raw = _db.collection(COLLECTION_NAME);
+    const initial = { _id: 'sailing', held: false };
+    const held = { ...initial, held: true };
+    const released = { ...initial, note: 'released' };
+    await raw.insertOne(initial);
+
+    const captures = Array.from({ length: 3 }, () => Promise.withResolvers());
+    let reads = 0;
+    let operation;
+    const oplogListener = {
+      listen(_namespace, handle, context) {
+        operation = handle.bind(context);
+        return { dispose() {} };
+      }
+    };
+    const collection = {
+      _collection: raw,
+      _getDocuments({ query }, done) {
+        const capture = captures[reads++];
+        raw
+          .find(query)
+          .toArray()
+          .then(
+            (rows) => capture.resolve(() => done(null, rows)),
+            (error) => capture.reject(error)
+          );
+      }
+    };
+    const init = vi.fn();
+    const changed = vi.fn();
+    const handle = new Observer({ query: {} }, {}, collection, { init, changed }, oplogListener);
+    t.onTestFinished(() => handle.stop());
+
+    const finishInitial = await captures[0].promise;
+    await raw.replaceOne({ _id: initial._id }, held);
+    operation({ op: 'u', o: held });
+    finishInitial();
+    expect(init).toHaveBeenCalledExactlyOnceWith([initial]);
+
+    const finishFirstCatchUp = await captures[1].promise;
+    await raw.replaceOne({ _id: initial._id }, released);
+    operation({ op: 'u', o: released });
+    finishFirstCatchUp();
+    const finishSecondCatchUp = await captures[2].promise;
+    finishSecondCatchUp();
+    expect(changed.mock.calls).toEqual([
+      [initial, held, 0],
+      [held, released, 0]
+    ]);
+
+    await raw.replaceOne({ _id: initial._id }, held);
+    operation({ op: 'u', o: held });
+    expect(changed).toHaveBeenLastCalledWith(null, held, 0);
+    expect(reads).toBe(3);
+  });
+
+  it('#oplog observe preserves the sorted limit when a change moves a row out of the window', async (t) => {
+    const raw = _db.collection(COLLECTION_NAME);
+    const first = { _id: 'first', rank: 1 };
+    const next = { _id: 'next', rank: 2 };
+    await raw.insertMany([first, next]);
+    let operation;
+    const oplogListener = {
+      listen(_namespace, handle, context) {
+        operation = handle.bind(context);
+        return { dispose() {} };
+      }
+    };
+    const collection = new Store(_db).collection(COLLECTION_NAME);
+    const init = vi.fn();
+    const added = vi.fn();
+    const removed = vi.fn();
+    const handle = new Observer({ query: {} }, { sort: { rank: 1 }, limit: 1 }, collection, { init, added, removed }, oplogListener);
+    t.onTestFinished(() => handle.stop());
+    await vi.waitFor(() => expect(init).toHaveBeenCalledExactlyOnceWith([first]));
+
+    const moved = { ...first, rank: 3 };
+    await raw.replaceOne({ _id: first._id }, moved);
+    operation({ op: 'u', o: moved });
+    await vi.waitFor(() => {
+      expect(removed).toHaveBeenCalledExactlyOnceWith(first, 0);
+      expect(added).toHaveBeenCalledExactlyOnceWith(next, 0);
+    });
+  });
+
+  it('#oplog observe stop during initial load disposes the listener without emitting init', async () => {
     var loadInitialCallback;
-    var listenCalls = 0;
+    const dispose = vi.fn();
     var initCalls = 0;
     var collection = {
       _collection: {
@@ -262,10 +438,7 @@ describe('Observe', function () {
     };
     var oplogListener = {
       listen: function () {
-        listenCalls++;
-        return {
-          dispose: function () {}
-        };
+        return { dispose };
       }
     };
     var handle = new Observer(
@@ -283,7 +456,7 @@ describe('Observe', function () {
     await handle.stop();
     loadInitialCallback(null, [{ _id: 'late' }]);
 
-    expect(listenCalls).toBe(0);
+    expect(dispose).toHaveBeenCalledOnce();
     expect(initCalls).toBe(0);
   });
 });

@@ -196,6 +196,64 @@ describe('Remote server/client', function () {
         }
       });
     }));
+  it.each(['remove', 'drop'])('replays the updated shared result after in-memory %s', async (mutation) => {
+    const collection = remote.collection('dollhouse');
+    const kept = { _id: 'kept' };
+    const deleted = { _id: 'removed' };
+    collection.insert([kept, deleted]);
+    const peerSocket = new SocketMock();
+    new ViewDbSocketServer(remote, peerSocket);
+    const peerVdb = new ViewDb(new Store(new Client(peerSocket.socketClient)));
+    const query = (db) => db.collection('dollhouse').find({}).sort({ _id: 1 });
+    const standby = vi.fn();
+    const removed = vi.fn();
+    const replay = vi.fn();
+    const standbyHandle = query(peerVdb).observe({ init: standby, removed });
+    const replayHandle = query(clientVdb).observe({ init: replay });
+    try {
+      await vi.waitFor(() => {
+        expect(standby).toHaveBeenCalledExactlyOnceWith([kept, deleted]);
+        expect(replay).toHaveBeenCalledExactlyOnceWith([kept, deleted]);
+      });
+      if (mutation === 'remove') {
+        await new Promise((resolve) => collection.remove({ _id: deleted._id }, resolve));
+        await vi.waitFor(() => expect(removed).toHaveBeenCalledExactlyOnceWith(deleted, 1));
+      } else {
+        collection.drop();
+        await vi.waitFor(() =>
+          expect(removed.mock.calls).toEqual([
+            [kept, 0],
+            [deleted, 0]
+          ])
+        );
+      }
+      client.onClientReconnected();
+      await vi.waitFor(() => expect(replay).toHaveBeenCalledTimes(2));
+      expect(replay).toHaveBeenLastCalledWith(mutation === 'remove' ? [kept] : []);
+      expect(remote._getObserverStats()).toMatchObject({ sharedObserverCount: 1, totalConsumerCount: 2 });
+    } finally {
+      standbyHandle.stop();
+      replayHandle.stop();
+    }
+  });
+  it('updates the shared snapshot for the committed prefix of a failed bulk insert', async () => {
+    const collection = remote.collection('dollhouse');
+    const existing = { _id: 'existing' };
+    const inserted = { _id: 'inserted' };
+    collection.insert(existing);
+    const added = vi.fn();
+    const init = vi.fn();
+    const handle = clientVdb.collection('dollhouse').find({}).sort({ _id: 1 }).observe({ init, added });
+    try {
+      await vi.waitFor(() => expect(init).toHaveBeenCalledExactlyOnceWith([existing]));
+      const failure = vi.fn();
+      collection.insert([inserted, existing, { _id: 'unwritten' }], failure);
+      expect(failure).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'Unique constraint!' }));
+      await vi.waitFor(() => expect(added).toHaveBeenCalledExactlyOnceWith(inserted, 1));
+    } finally {
+      handle.stop();
+    }
+  });
   it('#remote reconnected should work with hybrid', () =>
     new Promise((resolve, reject) => {
       remote.collection('dollhouse').insert({ _id: 'echo2' });

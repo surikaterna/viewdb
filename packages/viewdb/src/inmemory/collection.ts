@@ -24,17 +24,21 @@ class Collection extends EventEmitter implements CollectionLike {
       callback = options as Callback<VDocument[]>;
     }
     const docs: VDocument[] = _.isArray(documents) ? documents : [documents];
-    for (let i = 0; i < docs.length; i++) {
+    let error: Error | undefined;
+    let i = 0;
+    for (; i < docs.length; i++) {
       const document: Record<string, any> = docs[i];
       if (!_.isObject(document)) {
-        return callback!(new Error('Document must be object'));
+        error = new Error('Document must be object');
+        break;
       }
       if (!_.has(document, '_id')) {
         document._id = document.id || uuid();
       }
       const idx = _.findIndex(this._documents, { _id: document._id });
       if (op === 'insert' && idx >= 0) {
-        return callback!(new Error('Unique constraint!'));
+        error = new Error('Unique constraint!');
+        break;
       }
       if (idx === -1) {
         this._documents.push(document as VDocument);
@@ -42,10 +46,9 @@ class Collection extends EventEmitter implements CollectionLike {
         this._documents[idx] = document as VDocument;
       }
     }
-    this.emit('change', docs);
-    if (callback) {
-      callback(null, docs);
-    }
+    if (i > 0) this.emit('change', error ? docs.slice(0, i) : docs);
+    if (error) callback!(error);
+    else if (callback) callback(null, docs);
   }
 
   insert(documents: VDocument | VDocument[], options?: Record<string, any> | Callback<VDocument[]>, callback?: Callback<VDocument[]>): void {
@@ -57,7 +60,10 @@ class Collection extends EventEmitter implements CollectionLike {
   }
 
   drop(callback?: Callback): void {
-    this._documents = [];
+    if (this._documents.length) {
+      this._documents = [];
+      this.emit('change');
+    }
     if (callback) {
       callback(null);
     }
@@ -67,14 +73,15 @@ class Collection extends EventEmitter implements CollectionLike {
     return new Cursor(this, { query: query }, options || {}, this._getDocuments.bind(this));
   }
 
-  remove(query: Record<string, any>, options?: Record<string, any>, callback?: Callback): void {
+  remove(query: Record<string, any>, options?: Record<string, any> | Callback, callback?: Callback): void {
+    if (typeof options === 'function') callback = options as Callback;
     const q = new Kuery(query);
     const documents = q.find(this._documents);
-    this._documents = _.pullAll(this._documents, documents);
-
-    process.nextTick(function () {
-      callback!(null);
-    });
+    if (documents.length) {
+      _.pullAll(this._documents, documents);
+      this.emit('change', documents);
+    }
+    if (callback) process.nextTick(callback, null);
   }
 
   ensureIndex(): never {
