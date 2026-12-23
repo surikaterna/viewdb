@@ -71,6 +71,84 @@ it('holds reads and subscriptions until context is applied after handler install
   }
 });
 
+it.for(['resolved', 'rejected'])('gates legacy requests when context restoration is %s', async (outcome, t) => {
+  const { connect, barrier, socket, database } = await setup(t, undefined, false);
+  const { peer } = await connect();
+  const transport = new SocketClient(socket);
+  t.onTestFinished(() => transport.close());
+  const collection = new Client(transport).collection('sailings');
+  const legacyQuery = () => collection.find({});
+  const context = Promise.withResolvers();
+  const decorate = vi.fn((_collection, query, done) => done(query));
+  new ViewDbSocketServer(database, peer, decorate, undefined, undefined, undefined, context.promise);
+
+  const blockedRead = vi.fn();
+  const blockedInit = vi.fn();
+  legacyQuery().toArray(blockedRead);
+  const blocked = legacyQuery().observe({ init: blockedInit });
+  t.onTestFinished(() => blocked.stop());
+  await barrier();
+  expect(decorate).not.toHaveBeenCalled();
+
+  const settled = once(socket, readyEvent);
+  if (outcome === 'resolved') context.resolve();
+  else context.reject(new Error('context rejected'));
+  await settled;
+
+  const read = vi.fn();
+  const init = vi.fn();
+  legacyQuery().toArray(read);
+  const observer = legacyQuery().observe({ init });
+  t.onTestFinished(() => observer.stop());
+  await barrier();
+  if (outcome === 'resolved') {
+    const rows = [{ _id: 'sailing', held: false }];
+    await vi.waitFor(() => {
+      expect(read).toHaveBeenCalledExactlyOnceWith(null, rows);
+      expect(init).toHaveBeenCalledExactlyOnceWith(rows);
+    });
+    expect(decorate).toHaveBeenCalledTimes(2);
+    expect(database._getObserverStats().totalConsumerCount).toBe(1);
+  } else {
+    expect(decorate).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(init).not.toHaveBeenCalled();
+    expect(database._getObserverStats().totalConsumerCount).toBe(0);
+  }
+  expect(blockedRead).not.toHaveBeenCalled();
+  expect(blockedInit).not.toHaveBeenCalled();
+});
+
+it('fails a read when the connection ends before readiness and replays only the active subscription', async (t) => {
+  const { connect, barrier, socket, database, remote, states } = await setup(t);
+  const first = await connect();
+  const context = Promise.withResolvers();
+  new ViewDbSocketServer(database, first.peer, undefined, undefined, undefined, undefined, context.promise);
+  const query = () => remote.collection('sailings').find({});
+  const result = vi.fn();
+  const init = vi.fn();
+  query().toArray(result);
+  const observer = query().observe({ init });
+  t.onTestFinished(() => observer.stop());
+  await barrier();
+  expect(states).toHaveBeenLastCalledWith('waiting');
+  expect(first.requests).toEqual([]);
+
+  const disconnected = once(first.peer, 'disconnect');
+  socket.disconnect();
+  await disconnected;
+  expect(result).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: 'ViewDB connection interrupted' }));
+  context.resolve();
+
+  const replacement = await connect();
+  const updated = { _id: 'sailing', held: true };
+  database.collection('sailings').save(updated);
+  new ViewDbSocketServer(database, replacement.peer);
+  await vi.waitFor(() => expect(init).toHaveBeenCalledExactlyOnceWith([updated]));
+  expect(replacement.requests.map(({ p }) => p)).toEqual([expect.objectContaining({ observe: {} })]);
+  expect(result).toHaveBeenCalledTimes(1);
+});
+
 it('does not release requests when Socket.IO recovers an old readiness notification', async (t) => {
   const { connect, barrier, socket, database, remote, states } = await setup(t, undefined, false, { connectionStateRecovery: {} });
   const first = await connect();

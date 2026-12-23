@@ -201,15 +201,15 @@ class Client {
     clearTimeout(this.timer);
     this.attempt = undefined;
     this.generation = undefined;
+    const error = new Error('ViewDB connection interrupted');
     for (const request of Array.from(this.requests.values())) {
-      if (!request.sent) continue;
-      if (request.subscription) {
+      if (!request.subscription) {
+        this.fail(request, error);
+      } else if (request.sent) {
         this.requests.delete(request.id);
         request.id = nextRequestId(this.socket!);
         request.sent = false;
         this.requests.set(request.id, request);
-      } else {
-        this.fail(request, new Error('ViewDB connection interrupted'));
       }
     }
     this.setState('disconnected');

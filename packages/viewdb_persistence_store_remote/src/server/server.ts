@@ -164,11 +164,9 @@ class ViewDbSocketServer {
     });
 
     socket.on('/vdb/request', function (request: any) {
-      // Socket.IO flushes buffered packets before the client's connect listener.
-      // Legacy requests have no generation; opted-in requests must match this handler.
-      if (_disconnected || (request.generation !== undefined && (!readiness || !('generation' in readiness) || request.generation !== _socketId))) {
-        return;
-      }
+      // Context gates all clients. Socket.IO can also flush packets from an older connection before `connect`.
+      if (_disconnected || !readiness || !('generation' in readiness)) return;
+      if (request.generation !== undefined && request.generation !== readiness.generation) return;
       if (request.p.find) {
         _queryDecorator(request.p.collection, request.p.find, function (decoratedQuery: any) {
           var cursor = viewdb.collection(request.p.collection).find(decoratedQuery);
