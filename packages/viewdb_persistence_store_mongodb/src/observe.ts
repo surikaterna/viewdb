@@ -2,7 +2,8 @@ import _ = require('lodash');
 import Kuery = require('kuery');
 import { projectDocument } from './utils';
 import { LoggerFactory } from 'slf';
-import type { ObserveOptions, VDocument } from 'viewdb/dist/types';
+import { hideIdsInEvents, retainProjectedId, sameProjectedId } from 'viewdb/dist/observeProjection';
+import type { ObserveOptions, QueryObject, VDocument } from 'viewdb/dist/types';
 
 var ViewDB = require('viewdb');
 var merge = ViewDB.merge;
@@ -11,7 +12,7 @@ var LegacyObserver = ViewDB.Observer;
 const log = LoggerFactory.getLogger('viewdb:mongodb:observer');
 
 class Observer {
-  _queryOptions!: { query?: any; skip?: number; limit?: number; sort?: Record<string, 1 | -1>; project?: Record<string, 0 | 1> };
+  _queryOptions!: QueryObject;
   _query: any;
   _options!: ObserveOptions;
   _collection: any;
@@ -37,7 +38,7 @@ class Observer {
     self._queryOptions = queryOptions;
 
     if (!oplogListener) {
-      return new LegacyObserver(query, queryOptions, collection, options) as any;
+      return new LegacyObserver(query, queryOptions, collection, options, true);
     }
     var namespace = collection._collection.s.namespace;
     this._query = query;
@@ -88,7 +89,10 @@ class Observer {
       if (this._disposed) return;
       this.loading = true;
       this.reload = false;
-      const query = { ...this._query, ...this._queryOptions };
+      const query: QueryObject = { ...this._query, ...this._queryOptions };
+      // Indexed oplog deltas alone cannot maintain a sorted, bounded, or projected query result.
+      if (query.sort || query.skip || query.limit || query.project) this.refreshResult = read;
+      const hideId = retainProjectedId(query);
       this._collection._getDocuments(query, (_err: Error | null, result?: VDocument[]) => {
         if (this._disposed) return;
         if (result || previous === null) {
@@ -98,10 +102,11 @@ class Observer {
           this._cache.forEach((id, index) => {
             this._cacheIndex!.set(id, index);
           });
-          if (previous === null && this._options.init) {
-            this._options.init(rows);
+          const options = hideId ? hideIdsInEvents(this._options) : this._options;
+          if (previous === null && options.init) {
+            options.init(rows);
           } else {
-            merge(previous, rows, { ...this._options, comparatorId: comparator });
+            merge(previous, rows, { ...options, comparatorId: hideId ? sameProjectedId : comparator });
           }
           previous = rows;
         }
@@ -111,9 +116,6 @@ class Observer {
         else this.loading = false;
       });
     };
-    // Indexed oplog deltas alone cannot maintain a sorted, bounded, or projected query result.
-    const { sort, skip, limit, project } = this._queryOptions;
-    if (sort || skip || limit || project) this.refreshResult = read;
     read();
   }
 

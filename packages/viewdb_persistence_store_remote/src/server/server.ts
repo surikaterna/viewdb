@@ -1,5 +1,6 @@
 import _ = require('lodash');
 import { Logger } from 'slf';
+import { types } from 'util';
 import { v4 as uuid } from 'uuid';
 import type { VdbReadinessReply, VdbSocket } from '../types';
 
@@ -21,7 +22,10 @@ interface ConsumerCallbacks {
   ready: boolean;
 }
 
+type ObserveKey = string | symbol;
+
 interface SharedObserver {
+  collection: string;
   rows: unknown[] | null;
   handle: { stop: () => void; getStats?: () => { evalCount: number; matchCount: number; rawChangedCount: number; emittedChangedCount: number } } | null;
   consumers: Map<string, ConsumerCallbacks>;
@@ -29,13 +33,44 @@ interface SharedObserver {
 
 interface ObserveRegistration {
   i: number;
-  key: string | null;
+  key: ObserveKey | null;
   consumerId: string | null;
   token: number;
 }
 
-function observeKey(collection: string, query: any, sort?: any, limit?: any, skip?: any, project?: any): string {
-  return JSON.stringify({ collection, query, sort, limit, skip, project });
+function isJsonData(value: unknown, seen: Set<object>, depth = 0): boolean {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0);
+  if (typeof value !== 'object' || depth >= 100 || types.isProxy(value) || seen.has(value)) return false;
+
+  const array = Array.isArray(value);
+  if (Object.getPrototypeOf(value) !== (array ? Array.prototype : Object.prototype) || 'toJSON' in value) return false;
+  seen.add(value);
+
+  const keys = Reflect.ownKeys(value);
+  const length = array ? value.length : keys.length;
+  if (array && keys.length !== length + 1) return false; // Only the indices and length.
+  for (let i = 0; i < length; i++) {
+    const key = keys[i];
+    if (typeof key !== 'string' || (array && key !== String(i))) return false;
+    const property = Object.getOwnPropertyDescriptor(value, key);
+    if (!property?.enumerable || !Object.prototype.hasOwnProperty.call(property, 'value') || !isJsonData(property.value, seen, depth + 1)) {
+      return false;
+    }
+  }
+  return array || Object.prototype.toString.call(value) === '[object Object]';
+}
+
+function observeKey(collection: string, query: unknown, options: Record<string, unknown>): ObserveKey {
+  const seen = new Set<object>();
+  // Symbols give non-JSON inputs private registrations in the same lifecycle registry.
+  if (typeof collection !== 'string' || 'toJSON' in options || !isJsonData(query, seen)) return Symbol();
+  for (const name of Object.keys(options)) {
+    const value = options[name];
+    if (value !== undefined && !isJsonData(value, seen)) return Symbol();
+  }
+  // Only absent top-level options can be omitted. Keep field order for sort and embedded documents.
+  return JSON.stringify({ collection, query, options });
 }
 
 function broadcastChange(shared: SharedObserver, event: 'a' | 'r' | 'c' | 'm', value: object): void {
@@ -45,9 +80,9 @@ function broadcastChange(shared: SharedObserver, event: 'a' | 'r' | 'c' | 'm', v
   });
 }
 
-function getSharedRegistry(viewdb: any): Map<string, SharedObserver> {
+function getSharedRegistry(viewdb: any): Map<ObserveKey, SharedObserver> {
   if (!viewdb._vdbSharedObservers) {
-    viewdb._vdbSharedObservers = new Map<string, SharedObserver>();
+    viewdb._vdbSharedObservers = new Map<ObserveKey, SharedObserver>();
     viewdb._getObserverStats = function () {
       return getObserverStats(viewdb);
     };
@@ -80,9 +115,8 @@ function getObserverStats(viewdb: any): ObserverStats {
     perCollection: {}
   };
 
-  registry.forEach(function (shared, key) {
-    var parsed = JSON.parse(key);
-    var collection = parsed.collection;
+  registry.forEach(function (shared) {
+    var collection = shared.collection;
     var consumerCount = shared.consumers.size;
     stats.totalConsumerCount += consumerCount;
 
@@ -116,7 +150,7 @@ function getObserverStats(viewdb: any): ObserverStats {
   return stats;
 }
 
-function removeConsumer(registry: Map<string, SharedObserver>, key: string, consumerId: string): void {
+function removeConsumer(registry: Map<ObserveKey, SharedObserver>, key: ObserveKey, consumerId: string): void {
   var shared = registry.get(key);
   if (!shared) return;
   shared.consumers.delete(consumerId);
@@ -128,7 +162,7 @@ function removeConsumer(registry: Map<string, SharedObserver>, key: string, cons
   }
 }
 
-function stopRegisteredObserver(registry: Map<string, SharedObserver>, observer: ObserveRegistration): void {
+function stopRegisteredObserver(registry: Map<ObserveKey, SharedObserver>, observer: ObserveRegistration): void {
   if (observer.key && observer.consumerId) {
     removeConsumer(registry, observer.key, observer.consumerId);
   }
@@ -265,9 +299,10 @@ class ViewDbSocketServer {
             return;
           }
           var effectiveLimit = _.isNumber(request.p.limit) ? request.p.limit : globalLimit && _.isNumber(globalLimit) ? globalLimit : undefined;
+          const { collection, sort, skip, project } = request.p;
 
           var consumerId = _socketId + ':' + observeId;
-          var key = observeKey(request.p.collection, decoratedQuery, request.p.sort, effectiveLimit, request.p.skip, request.p.project);
+          var key = observeKey(collection, decoratedQuery, { sort, limit: effectiveLimit, skip, project, readPreference, batchMs: _batchMs });
           var events = request.p.events || { i: true, a: true, r: true, c: true, m: true };
 
           var consumer: ConsumerCallbacks = {
@@ -289,6 +324,7 @@ class ViewDbSocketServer {
           } else {
             // Create new shared observer
             var newShared: SharedObserver = {
+              collection,
               handle: null,
               consumers: new Map(),
               rows: null
@@ -296,21 +332,21 @@ class ViewDbSocketServer {
             newShared.consumers.set(consumerId, consumer);
             registry.set(key, newShared);
 
-            var cursor = viewdb.collection(request.p.collection).find(decoratedQuery);
+            var cursor = viewdb.collection(collection).find(decoratedQuery);
             if (readPreference && cursor.setReadPreference) {
               cursor.setReadPreference(readPreference);
             }
-            if (request.p.sort) {
-              cursor.sort(request.p.sort);
+            if (sort) {
+              cursor.sort(sort);
             }
             if (effectiveLimit !== undefined) {
               cursor.limit(effectiveLimit);
             }
-            if (_.isNumber(request.p.skip)) {
-              cursor.skip(request.p.skip);
+            if (_.isNumber(skip)) {
+              cursor.skip(skip);
             }
-            if (request.p.project) {
-              cursor.project(request.p.project);
+            if (project) {
+              cursor.project(project);
             }
 
             var observeOptions: any = {

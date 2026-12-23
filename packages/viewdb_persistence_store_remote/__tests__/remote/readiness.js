@@ -275,6 +275,52 @@ it('replays a sorted limited observer from the shared rows without querying agai
   await vi.waitFor(() => expect(standbyChanged).toHaveBeenLastCalledWith(held, released, 1));
 });
 
+it('keeps observers with different server-decorated RegExp scopes separate', async (t) => {
+  const { connect, barrier, socket, database, remote } = await setup(t);
+  const { peer } = await connect();
+  const collection = database.collection('sailings');
+  const east = { _id: 'east-sailing', berth: 'east-1', held: false };
+  const west = { _id: 'west-sailing', berth: 'west-1', held: false };
+  collection.save([east, west]);
+
+  const scope = (berth) => (_collection, query, done) => done({ ...query, berth: { $regex: berth } });
+  new ViewDbSocketServer(database, peer, scope(/^east-/));
+  const eastInit = vi.fn();
+  const eastChanged = vi.fn();
+  const eastObserver = remote.collection('sailings').find({}).observe({ init: eastInit, changed: eastChanged });
+  t.onTestFinished(() => eastObserver.stop());
+  await vi.waitFor(() => expect(eastInit).toHaveBeenCalledExactlyOnceWith([east]));
+
+  const otherSocket = io(socket.io.uri, { forceNew: true, reconnection: false, transports: ['websocket'] });
+  t.onTestFinished(() => otherSocket.disconnect());
+  const [otherPeer] = await once(peer.nsp, 'connection');
+  new ViewDbSocketServer(database, otherPeer, scope(/^west-/));
+  const otherTransport = new SocketClient(otherSocket);
+  t.onTestFinished(() => otherTransport.close());
+  const legacy = new ViewDb(new Client(otherTransport));
+  const westInit = vi.fn();
+  const westChanged = vi.fn();
+  legacy.collection('sailings').find({}).observe({ init: westInit, changed: westChanged });
+  await vi.waitFor(() => expect(westInit).toHaveBeenCalledExactlyOnceWith([west]));
+  expect(database._getObserverStats().perCollection.sailings).toMatchObject({ sharedObservers: 2, consumers: 2 });
+
+  const eastHeld = { ...east, held: true };
+  const westHeld = { ...west, held: true };
+  collection.save([eastHeld, westHeld]);
+  await vi.waitFor(() => {
+    expect(eastChanged).toHaveBeenCalledExactlyOnceWith(east, eastHeld, 0);
+    expect(westChanged).toHaveBeenCalledExactlyOnceWith(west, westHeld, 0);
+  });
+
+  eastObserver.stop();
+  await barrier();
+  expect(database._getObserverStats().perCollection.sailings).toMatchObject({ sharedObservers: 1, consumers: 1 });
+  const disconnected = once(otherPeer, 'disconnect');
+  otherSocket.disconnect();
+  await disconnected;
+  expect(database._getObserverStats()).toMatchObject({ sharedObserverCount: 0, totalConsumerCount: 0 });
+});
+
 it('cancels a legacy registration that was stopped while disconnected', async (t) => {
   const { connect, barrier, socket, database } = await setup(t);
   const { peer } = await connect();
